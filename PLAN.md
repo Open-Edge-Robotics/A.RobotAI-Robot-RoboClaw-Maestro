@@ -651,22 +651,42 @@ Docker Compose
 
 ## 14. 구현 단계
 
+> **구현 현황 표시 (2026-12-07 기준)**
+> `[x]` 구현됨 · `[ ]` 미구현 · `[ ] … — **부분**: …` 일부만 구현(남은 부분 명시).
+> 근거는 [implementation-status-20260923.md](implementation-status-20260923.md)와 그 이후 변경(2026-12-07 원격 취소·BT 1단계, [docs/BT_STAGE1_REACTIVE_CHANGES.md](docs/BT_STAGE1_REACTIVE_CHANGES.md))입니다. 판정은 파일 존재가 아니라 완료 기준 충족 여부로 합니다.
+> Phase 9~11은 이 PLAN 작성 이후 추가한 Behavior Tree 고도화 단계입니다.
+
+| Phase | 판정 | 남은 핵심 항목 |
+| --- | --- | --- |
+| 0 기반·ADR | 완료 | CI workflow |
+| 1 Domain·상태 머신 | 대부분 완료 | aggregate+event 단일 transaction(Unit of Work), AuditLog entity |
+| 2 RosGrpc PoC | MVP 완료 | RosGrpc 자체 capability·cancel contract 없음(Robo-Claw 제약) |
+| 3 Registry·Telemetry API | 대부분 완료 | 외부 IdP, telemetry 장기 집계 |
+| 4 Orchestrator·Scheduler | 핵심 구현 | RosGrpc ACK 분리, 원격 pause/resume, background scheduling worker |
+| 5 LLM Agent | 대부분 완료 | provider 실제 token usage, 자동 replanning trigger |
+| 6 Console | 부분 구현 | 실제 지도, DAG 그래프, Robot 상세 화면 |
+| 7 FleetControl | 코드 구현·실기기 검증 대기 | 실기기 인수, AgentStatus 통합, pause/resume |
+| 8 운영 안정화 | 부분 구현 | OpenTelemetry, 인증서 교체 자동화, 부하 테스트, restore 자동 검증 |
+| 9 BT 1단계 반응형 실행 | 구현·실기기 검증 대기 | 실기기 halt·cancel 검증, BT 실행 상태 영속화, Console 표시 |
+| 10 BT 2단계 내결함성 | 계획 | 전체 |
+| 11 BT 3단계 PA-BT 확장 | 계획 | 전체 |
+
 ## Phase 0 — 프로젝트 기반과 Architecture Decision Records
 
 ### 작업
 
-- [ ] `pyproject.toml` 생성
-- [ ] 기본 package와 test 구조 생성
-- [ ] Ruff, pytest, coverage 설정
-- [ ] `.env.example` 작성
-- [ ] Docker Compose와 PostgreSQL 개발 환경 작성
-- [ ] ADR 작성
-  - [ ] ADR-001: 기존 RosGrpc를 MVP transport로 사용
-  - [ ] ADR-002: Mission/Task 상태 머신
-  - [ ] ADR-003: at-least-once + idempotency
-  - [ ] ADR-004: LLM과 결정론적 orchestrator 책임 분리
-  - [ ] ADR-005: 좌표계와 resource lock
-- [ ] API와 DB migration 기본 구성
+- [x] `pyproject.toml` 생성
+- [x] 기본 package와 test 구조 생성
+- [x] Ruff, pytest, coverage 설정
+- [x] `.env.example` 작성
+- [x] Docker Compose와 PostgreSQL 개발 환경 작성
+- [x] ADR 작성
+  - [x] ADR-001: 기존 RosGrpc를 MVP transport로 사용
+  - [x] ADR-002: Mission/Task 상태 머신
+  - [x] ADR-003: at-least-once + idempotency
+  - [x] ADR-004: LLM과 결정론적 orchestrator 책임 분리
+  - [x] ADR-005: 좌표계와 resource lock
+- [x] API와 DB migration 기본 구성
 
 ### 완료 기준
 
@@ -681,22 +701,22 @@ Docker Compose
 
 ### 작업
 
-- [ ] Robot, Mission, Task, Command, Event entity 구현
-- [ ] Mission/Task enum과 허용 전이 함수 구현
-- [ ] dependency DAG validation 구현
-- [ ] idempotency key 규칙 구현
-- [ ] repository port 정의
-- [ ] SQLAlchemy/SQLModel adapter와 migration 구현
-- [ ] event/audit 기록 구현
+- [x] Robot, Mission, Task, Command, Event entity 구현
+- [x] Mission/Task enum과 허용 전이 함수 구현
+- [x] dependency DAG validation 구현
+- [x] idempotency key 규칙 구현
+- [x] repository port 정의
+- [x] SQLAlchemy/SQLModel adapter와 migration 구현
+- [ ] event/audit 기록 구현 — **부분**: 상태 전이 event는 기록, aggregate 변경과 event append의 단일 transaction(Unit of Work)과 API 전체 AuditLog entity 없음
 
 ### 필수 테스트
 
-- [ ] 정상 상태 전이
-- [ ] 허용되지 않은 전이 거부
-- [ ] dependency cycle 거부
-- [ ] 동일 idempotency key 중복 생성 방지
-- [ ] transaction rollback
-- [ ] 재시작 후 상태 복구
+- [x] 정상 상태 전이
+- [x] 허용되지 않은 전이 거부
+- [x] dependency cycle 거부
+- [x] 동일 idempotency key 중복 생성 방지
+- [x] transaction rollback
+- [x] 재시작 후 상태 복구
 
 ### 완료 기준
 
@@ -709,15 +729,15 @@ Docker Compose
 
 ### 작업
 
-- [ ] `RosGrpcRobotGateway` 구현
-- [ ] YAML 또는 DB 기반 정적 robot endpoint 등록
-- [ ] `Ping`, `GetRobotInfo` 연동
-- [ ] `GetRobotStatusStream` 수집
-- [ ] `ExecuteTask`, `ExecuteSkill` 연동
-- [ ] `EmergencyStop` 연동
-- [ ] 지수 backoff 기반 reconnect
-- [ ] 연결 상태와 stale heartbeat 판정
-- [ ] fake RosGrpc robot server 작성
+- [x] `RosGrpcRobotGateway` 구현
+- [x] YAML 또는 DB 기반 정적 robot endpoint 등록
+- [x] `Ping`, `GetRobotInfo` 연동
+- [x] `GetRobotStatusStream` 수집
+- [x] `ExecuteTask`, `ExecuteSkill` 연동
+- [x] `EmergencyStop` 연동
+- [x] 지수 backoff 기반 reconnect
+- [x] 연결 상태와 stale heartbeat 판정
+- [x] fake RosGrpc robot server 작성
 
 ### 주의
 
@@ -739,19 +759,19 @@ Docker Compose
 
 ### 작업
 
-- [ ] Registry application service 구현
-- [ ] Robot 상태 snapshot 저장
-- [ ] telemetry event 저장 정책 구현
-- [ ] 오래된 telemetry cleanup/retention 정책
-- [ ] REST API 구현
-  - [ ] `GET /api/v1/robots`
-  - [ ] `GET /api/v1/robots/{robot_id}`
-  - [ ] `GET /api/v1/robots/{robot_id}/events`
-  - [ ] `POST /api/v1/robots/{robot_id}/skills/{skill_name}`
-  - [ ] `POST /api/v1/robots/{robot_id}/tasks`
-  - [ ] `POST /api/v1/robots/{robot_id}/emergency-stop`
-  - [ ] `POST /api/v1/fleet/emergency-stop`
-- [ ] Fleet WebSocket event endpoint 구현
+- [x] Registry application service 구현
+- [x] Robot 상태 snapshot 저장
+- [x] telemetry event 저장 정책 구현
+- [x] 오래된 telemetry cleanup/retention 정책
+- [x] REST API 구현
+  - [x] `GET /api/v1/robots`
+  - [x] `GET /api/v1/robots/{robot_id}`
+  - [x] `GET /api/v1/robots/{robot_id}/events`
+  - [x] `POST /api/v1/robots/{robot_id}/skills/{skill_name}`
+  - [x] `POST /api/v1/robots/{robot_id}/tasks`
+  - [x] `POST /api/v1/robots/{robot_id}/emergency-stop`
+  - [x] `POST /api/v1/fleet/emergency-stop`
+- [x] Fleet WebSocket event endpoint 구현
 
 ### 완료 기준
 
@@ -765,16 +785,19 @@ Docker Compose
 
 ### 작업
 
-- [ ] Mission 생성·시작·일시정지·취소 구현
-- [ ] ready task 계산
-- [ ] capability filtering
-- [ ] robot scoring 구현
-- [ ] task dispatch와 ACK 처리
-- [ ] timeout과 `UNKNOWN` 처리
-- [ ] 제한된 retry
-- [ ] 다른 로봇으로 재배정
-- [ ] resource lock 및 lease
-- [ ] Maestro 시작 시 reconciliation
+- [x] Mission 생성·시작·일시정지·취소 구현 (일시정지는 새 Task 시작만 막음, 로봇 측 pause/resume handler는 미구현)
+- [x] ready task 계산
+- [x] capability filtering
+- [x] robot scoring 구현
+- [ ] task dispatch와 ACK 처리 — **부분**: dispatch와 FleetControl ACK는 구현, 기존 RosGrpc는 ACK와 최종 결과가 분리되지 않음
+- [x] (추가) 실행 중 원격 Task cancel — `RobotGateway.cancel_task`, `CANCEL_REQUESTED → CANCELLED` (FleetControl 경로, 2026-12-07)
+- [x] (추가) 실행 중 safety 재평가 — `evaluate_running`: E-Stop, 이동 중 배터리 15% 미만, 필요 센서 이상 시 halt (2026-12-07)
+- [ ] (추가) READY Mission 자동 처리 background scheduling worker, 다중 worker leader election
+- [x] timeout과 `UNKNOWN` 처리
+- [x] 제한된 retry
+- [x] 다른 로봇으로 재배정
+- [x] resource lock 및 lease
+- [x] Maestro 시작 시 reconciliation
 
 ### 초기 Scheduler 점수 요소
 
@@ -810,26 +833,26 @@ score = distance_cost
 
 ### 작업
 
-- [ ] LLM provider port 정의
-- [ ] OpenAI/Ollama 중 최소 한 provider adapter 구현
-- [ ] Mission Plan JSON schema 정의
-- [ ] plan parser 및 validator 구현
-- [ ] Agent tool 구현
-- [ ] prompt와 safety instruction 작성
-- [ ] plan 수정과 제한된 replanning 구현
-- [ ] token, latency, parse error metric 기록
+- [x] LLM provider port 정의
+- [x] OpenAI/Ollama 중 최소 한 provider adapter 구현 (Ollama, OpenAI, Azure OpenAI, Anthropic)
+- [x] Mission Plan JSON schema 정의
+- [x] plan parser 및 validator 구현
+- [x] Agent tool 구현
+- [x] prompt와 safety instruction 작성
+- [x] plan 수정과 제한된 replanning 구현
+- [ ] token, latency, parse error metric 기록 — **부분**: latency·parse error·token 추정치 기록, provider 실제 token usage 미통합
 
 ### 필수 테스트
 
-- [ ] 정상 plan 파싱
-- [ ] markdown fence가 포함된 응답
-- [ ] 잘못된 JSON
-- [ ] 존재하지 않는 robot/capability
-- [ ] dependency cycle
-- [ ] 과도한 task 수
-- [ ] retry/replanning budget 소진
-- [ ] prompt injection 입력
-- [ ] provider timeout
+- [x] 정상 plan 파싱
+- [x] markdown fence가 포함된 응답
+- [x] 잘못된 JSON
+- [x] 존재하지 않는 robot/capability
+- [x] dependency cycle
+- [x] 과도한 task 수
+- [x] retry/replanning budget 소진
+- [x] prompt injection 입력
+- [x] provider timeout
 
 ### 완료 기준
 
@@ -844,17 +867,17 @@ score = distance_cost
 
 ### 화면
 
-- [ ] Fleet overview
-- [ ] 지도 위 로봇 위치
-- [ ] 로봇 상태 상세
-- [ ] Mission 목록 및 상세
-- [ ] Task DAG와 진행률
-- [ ] 로봇·Mission 이벤트 타임라인
-- [ ] 사용자 목표 입력
-- [ ] 직접 task/skill 실행
-- [ ] 승인 대기 목록
-- [ ] 로봇별 정지 및 전체 emergency stop
-- [ ] 요청 시 camera snapshot
+- [x] Fleet overview
+- [ ] 지도 위 로봇 위치 — **부분**: 좌표 표시만, MapLibre/Leaflet 실제 지도 없음
+- [ ] 로봇 상태 상세 — **부분**: Fleet 카드에 상태·배터리·capability 트리 표시, 별도 Robot 상세 화면 없음
+- [x] Mission 목록 및 상세
+- [ ] Task DAG와 진행률 — **부분**: dependency 목록과 Mission Behavior Tree(로봇별 보기, 노드 상태) 표시, 그래프형 DAG 없음
+- [x] 로봇·Mission 이벤트 타임라인
+- [x] 사용자 목표 입력
+- [x] 직접 task/skill 실행
+- [x] 승인 대기 목록
+- [x] 로봇별 정지 및 전체 emergency stop
+- [x] 요청 시 camera snapshot
 
 ### 완료 기준
 
@@ -871,25 +894,25 @@ score = distance_cost
 
 ### Maestro 작업
 
-- [ ] `fleet_control.proto` 확정
-- [ ] 양방향 stream server
-- [ ] registration/session 관리
-- [ ] command ACK 및 TaskUpdate 처리
-- [ ] stream backpressure와 queue limit
-- [ ] reconnect/reconciliation
-- [ ] mTLS 인증
+- [x] `fleet_control.proto` 확정
+- [x] 양방향 stream server
+- [x] registration/session 관리
+- [x] command ACK 및 TaskUpdate 처리
+- [x] stream backpressure와 queue limit
+- [x] reconnect/reconciliation
+- [x] mTLS 인증
 
 ### Robo-Claw 작업
 
-- [ ] Maestro outbound client package 추가
-- [ ] RobotDescriptor 생성
-- [ ] SkillManager 기반 capability manifest 생성
-- [ ] AgentStatus, health, pose, queue 통합 telemetry 생성
-- [ ] 구조화 TaskCommand 수신
-- [ ] command idempotency 영속 저장
-- [ ] task progress/result event 전달
-- [ ] cancel task 지원
-- [ ] 로컬 safety rejection error code 표준화
+- [x] Maestro outbound client package 추가
+- [x] RobotDescriptor 생성
+- [ ] SkillManager 기반 capability manifest 생성 — **부분**: `SKILLS.md` 기반 manifest 생성, runtime SkillManager 목록 교차 검증 미연결
+- [ ] AgentStatus, health, pose, queue 통합 telemetry 생성 — **부분**: heartbeat·battery·pose·map telemetry 구현, AgentStatus/current skill/queue depth 상세 미연결
+- [x] 구조화 TaskCommand 수신
+- [x] command idempotency 영속 저장
+- [x] task progress/result event 전달
+- [x] cancel task 지원 — ExecuteTask goal cancel + 선점 정지 스킬, `error_code=CANCELLED` (2026-12-07). 정지 스킬이 없는 동작(매니퓰레이션)은 끝날 때까지 대기, 실기기 검증 대기
+- [ ] 로컬 safety rejection error code 표준화 — **부분**: connector 수준 코드(`COMMAND_LIMIT_REACHED`, `LOCAL_ERROR`, `TASK_NOT_RUNNING`, `CANCEL_FAILED`, `CANCELLED` 등)는 있으나 로봇 safety rejection 전체 체계는 미정
 
 ### 완료 기준
 
@@ -905,18 +928,18 @@ score = distance_cost
 
 ### 작업
 
-- [ ] mTLS 인증서 발급·교체 절차
-- [ ] RBAC
-- [ ] Prometheus metrics
+- [ ] mTLS 인증서 발급·교체 절차 — **부분**: TLS/mTLS server/client 구현, 발급·교체 자동화와 실기기 인증서 검증 없음
+- [x] RBAC (read/control/admin token 역할, 외부 IdP 연동은 미구현)
+- [x] Prometheus metrics
 - [ ] OpenTelemetry tracing
-- [ ] 구조화 JSON log
-- [ ] DB backup/restore
-- [ ] event retention
-- [ ] rate limit
-- [ ] network fault injection
-- [ ] 로봇 및 Maestro 재시작 테스트
+- [x] 구조화 JSON log
+- [ ] DB backup/restore — **부분**: PostgreSQL backup/restore 문서만, restore 자동 검증 없음
+- [x] event retention
+- [x] rate limit
+- [ ] network fault injection — **부분**: reconnect fault test만, fault injection suite 없음
+- [x] 로봇 및 Maestro 재시작 테스트
 - [ ] 부하 테스트
-- [ ] 운영 runbook
+- [x] 운영 runbook
 
 ### 핵심 metric
 
@@ -930,6 +953,83 @@ score = distance_cost
 - emergency stop ACK 시간
 - gRPC reconnect 횟수
 - WebSocket client 수
+
+---
+
+## Phase 9 — Behavior Tree 1단계: 반응형 실행
+
+근거 이론: *Behavior Trees in Robotics and AI* §1.3(tick·Running·halt), Remark 1.1(reactive vs non-reactive), §3.4(안전 Sequence), §3.1·§3.5(PPA). 이전 Mission BT runner는 한 번 순회하며 Action 완료를 기다리는 non-reactive 실행이었습니다.
+
+### 작업
+
+- [x] 매 tick 루트부터 재평가하는 반응형 runner (`poll_sec`, Action은 백그라운드 실행 중 `RUNNING`)
+- [x] 조건이 깨지면 실행 중 Action halt + 원격 `cancel_task` 전송, `task.cancel_requested` event
+- [x] 실행 중 안전 감시 `evaluate_running` (E-Stop, 이동 중 배터리 중단 기준 15%, 필요 센서 이상)
+- [x] 배터리 조건 hysteresis(10%) — 경계값 chattering 방지
+- [x] PPA: postcondition이 있는 Task를 `Fallback[Condition(satisfies), Action]`으로 구성, 이미 만족하면 실행 생략(`READY → SUCCEEDED`)
+- [x] `UNKNOWN` 결과를 사후조건으로 해소 (`task.unknown_resolved`)
+- [x] 상태 조건 노드 `RobotOnline`, `RobotAtPose`
+- [x] Robo-Claw cancel handler 연동 (`error_code=CANCELLED → Task CANCELLED`)
+- [ ] 중단 기준 `running_battery_halt_pct` 환경변수 노출
+- [ ] BT 실행 상태(노드 상태·사이클) 영속화와 Maestro 재시작 후 재개
+- [ ] Console에 halt·취소 사유와 신규 조건 노드 표시
+- [ ] 원격 pause/resume handler, 정지 스킬이 없는 동작의 취소
+
+### 필수 테스트
+
+- [x] 실행 중 조건 실패 시 halt와 cancel 전송
+- [x] hysteresis 경계값에서 재시작 반복 없음
+- [x] 사후조건 만족 시 Action 생략, `UNKNOWN` 해소
+- [x] cancel 미지원 로봇(`CANCEL_UNSUPPORTED`)은 결과까지 대기
+- [x] FleetControl `CANCELLED` error code → Task `CANCELLED`
+- [ ] 실제 Robo-Claw에서 halt → 로봇 정지 → `CANCELLED` 흐름
+
+### 완료 기준
+
+- 실행 중 safety 조건이 깨지면 다음 tick 안에 Action이 halt되고 로봇에 취소가 전달된다. (fake robot 검증 완료, 실기기 대기)
+- 이미 달성된 목표에 대해 중복 물리 동작을 보내지 않는다. (구현)
+- 결과를 알 수 없는 Task를 재전송하지 않고 사후조건으로 판정한다. (구현)
+- 측정 지표: halt→정지 지연, `UNKNOWN` 해소율, 중복 dispatch 수.
+
+---
+
+## Phase 10 — Behavior Tree 2단계: 트리 내 내결함성
+
+근거 이론: §7.1.8(Fallback 내결함성), §4.1(Utility BT), 9장(Stochastic BT). Phase 9의 tick·halt 위에서 동작합니다.
+
+### 작업
+
+- [ ] runner 내부(`_choose_robot`)의 대체 로봇 선택을 계획 시점 `Fallback[후보 로봇]`으로 컴파일하고 Console에 표시
+- [ ] Utility Fallback: 매 tick 후보 로봇 점수(배터리·거리·queue)로 재정렬
+- [ ] 대체 로봇에도 승인·배터리 safety policy 동일 적용
+- [ ] Stochastic BT로 Dry-run에 Mission P(성공)·MTTS 표시, 계획 후보 비교
+- [ ] AgentOps Run Log에서 스킬별 성공확률·실행 시간 자동 갱신
+
+### 완료 기준
+
+- 지정 로봇 실패 시 재계획 없이 트리 안의 대체 로봇으로 복구된다.
+- Dry-run이 실행 전 성공확률을 표시한다.
+- 측정 지표: 대체 로봇 복구율, 예측 대비 실측 성공률 오차, 운영자 수동 개입 횟수.
+
+---
+
+## Phase 11 — Behavior Tree 3단계: PA-BT 국소 확장
+
+근거 이론: 7장(Backchaining, PA-BT), MRBTP(다중 로봇 BT 계획), LLM-HBT. Phase 9의 PPA 형식을 그대로 사용합니다.
+
+### 작업
+
+- [ ] tick에서 실패한 조건 감지 → LLM이 그 조건을 달성할 후보 PPA 제안
+- [ ] 후보를 기존 plan validator(스키마·capability·위험도)로 결정론적 검증
+- [ ] 실패 조건 자리에만 서브트리 삽입, 안전 Sequence 아래 유지, 다른 체인 무영향
+- [ ] `peer_requests` → 후속 Task 방식을 조건 매개 로봇 간 cross-tree 확장으로 일반화
+- [ ] 위험 확장은 사람 승인 경유
+
+### 완료 기준
+
+- 실패 시 전체 replan 대신 해당 조건만 확장된다.
+- 확장된 서브트리도 safety policy와 승인 규칙을 통과한 것만 실행된다.
+- 측정 지표: 전체 replan 횟수, 실패→복구 시간, 사람 승인이 필요한 확장 비율.
 
 ---
 
@@ -1038,18 +1138,20 @@ OpenAPI schema와 실제 domain schema는 별도로 두되 변환을 명시적�
 
 Maestro 개발 중 `../robo-claw` 변경이 필요하면 한 번에 큰 변경을 하지 말고 아래 순서로 독립 PR을 만든다.
 
-1. `GetCapabilities` 구조화 RPC
-2. Agent 상태와 sensor health가 포함된 telemetry
-3. `mission_id`, `task_id`, `command_id`, `attempt_id` 전달
-4. Task progress event
-5. 실행 중 Task cancel contract
-6. command idempotency 영속 저장
-7. `session_id`/boot ID
-8. `site_id`, `map_id`, `map_version`, `frame_id`
-9. 구조화 error code
-10. `robo_claw_grpc` 인증/TLS
-11. camera stream과 telemetry 분리
-12. protocol/software version negotiation
+| # | 변경 요청 | 현황 (2026-12-07) |
+| --- | --- | --- |
+| 1 | `GetCapabilities` 구조화 RPC | 구현 — FleetControl 등록 시 capability manifest 전달(RosGrpc에는 없음) |
+| 2 | Agent 상태와 sensor health가 포함된 telemetry | 부분 — heartbeat·battery·pose·map, AgentStatus/queue depth 미연결 |
+| 3 | `mission_id`, `task_id`, `command_id`, `attempt_id` 전달 | 구현 — FleetControl command 필드 |
+| 4 | Task progress event | 부분 — `TaskUpdate.progress` 필드와 결과 전달, 단계별 progress 보고는 제한적 |
+| 5 | 실행 중 Task cancel contract | 구현 — `CancelTaskCommand` handler(2026-12-07), 실기기 검증 대기 |
+| 6 | command idempotency 영속 저장 | 구현 — SQLite journal, 재시작 후 duplicate 차단 |
+| 7 | `session_id`/boot ID | 구현 — FleetControl session |
+| 8 | `site_id`, `map_id`, `map_version`, `frame_id` | 구현 |
+| 9 | 구조화 error code | 부분 — connector 수준 코드, 로봇 safety rejection 체계 미정 |
+| 10 | `robo_claw_grpc` 인증/TLS | 구현 — TLS/mTLS client, 실기기 인증서 검증 대기 |
+| 11 | camera stream과 telemetry 분리 | 구현 — `RequestSnapshotCommand` 요청 시 snapshot |
+| 12 | protocol/software version negotiation | 구현 — `protocol_version` 검사 |
 
 Robo-Claw의 기존 public API를 변경할 때는 generated protobuf, 테스트, README와 관련 문서를 함께 갱신한다.
 
@@ -1216,22 +1318,22 @@ pytest -m "not hardware and not e2e"
 
 ## 22. MVP 완료 정의
 
-아래 항목을 모두 만족하면 첫 MVP를 완료한 것으로 본다.
+아래 항목을 모두 만족하면 첫 MVP를 완료한 것으로 본다. (2026-12-07 기준: 14개 중 10개 충족, 3개 부분, 1개 미실시)
 
-- [ ] 최소 3대의 fake/simulated robot 동시 관리
-- [ ] robot 상태와 연결 상태 실시간 표시
-- [ ] 자연어 목표를 검증된 Mission/Task로 변환
-- [ ] capability 기반 Task 배정
-- [ ] dependency 기반 순차 및 독립 Task 병렬 실행
-- [ ] 성공, 실패, timeout, unknown, cancel 상태 추적
-- [ ] retry budget과 재배정 동작
-- [ ] 중복 command 방지
-- [ ] 로봇별 및 fleet emergency stop
-- [ ] Maestro 재시작 후 Mission/Task 복구 및 reconciliation
-- [ ] 모든 명령과 상태 변경 audit log
-- [ ] 단위·컴포넌트·계약·통합 테스트 통과
-- [ ] 실제 로봇 2대 이상으로 제한된 인수 시나리오 통과
-- [ ] 운영 및 장애 대응 문서 작성
+- [x] 최소 3대의 fake/simulated robot 동시 관리
+- [x] robot 상태와 연결 상태 실시간 표시
+- [x] 자연어 목표를 검증된 Mission/Task로 변환
+- [x] capability 기반 Task 배정
+- [x] dependency 기반 순차 및 독립 Task 병렬 실행
+- [ ] 성공, 실패, timeout, unknown, cancel 상태 추적 — **부분**: FleetControl 경로는 원격 cancel·`CANCELLED`까지 추적(fake robot), RosGrpc는 cancel contract 없음, 실기기 검증 대기
+- [x] retry budget과 재배정 동작
+- [ ] 중복 command 방지 — **부분**: Maestro DB unique key와 Robo-Claw journal 테스트 완료, 실기기 검증 대기
+- [x] 로봇별 및 fleet emergency stop
+- [x] Maestro 재시작 후 Mission/Task 복구 및 reconciliation
+- [ ] 모든 명령과 상태 변경 audit log — **부분**: 주요 상태·승인·dispatch event 기록, 단일 transaction Unit of Work 없음
+- [x] 단위·컴포넌트·계약·통합 테스트 통과
+- [ ] 실제 로봇 2대 이상으로 제한된 인수 시나리오 통과 — 미실시
+- [x] 운영 및 장애 대응 문서 작성
 
 ---
 

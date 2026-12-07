@@ -8,15 +8,18 @@ Robo-Claw Maestro는 여러 Robo-Claw 로봇을 중앙에서 모니터링하고 
 | --- | --- | --- | --- |
 | Phase 0 | 완료 | 패키지, Ruff/pytest, Docker Compose, PostgreSQL, Alembic, SQLite 자동 migration, health/readiness, ADR | CI workflow는 아직 없음 |
 | Phase 1 | 대부분 완료 | Domain 상태 머신, DAG, Command idempotency, SQLModel 저장소, 상태 event, 재시작 복구 | aggregate 저장과 event append를 하나의 DB transaction으로 묶는 unit of work 보강 필요 |
-| Phase 2 | MVP 완료 | RosGrpc unary/stream adapter, 정적 endpoint, 자동 monitor, exponential backoff, fake gRPC 3대, disconnect/reconnect/session test | 기존 RosGrpc 자체의 구조화 capability와 cancel contract는 없음 |
+| Phase 2 | MVP 완료 | RosGrpc unary/stream adapter, 정적 endpoint, 자동 monitor, exponential backoff, fake gRPC 3대, disconnect/reconnect/session test | 기존 RosGrpc 자체의 구조화 capability와 cancel contract는 없음(`cancel_task`는 `CANCEL_UNSUPPORTED` 반환, 원격 취소는 FleetControl 경로 사용) |
 | Phase 3 | 대부분 완료 | Registry, snapshot 저장, telemetry event/retention, REST API, WebSocket event, read/control/admin token | 장기 telemetry 집계 정책과 외부 IdP 기반 RBAC는 없음 |
-| Phase 4 | 핵심 구현 | Mission lifecycle, dependency/병렬 dispatch, retry/reassignment, DB resource lease, startup reconciliation, safety policy, deadline | RosGrpc ACK 분리, 실행 중 원격 cancel/pause, distributed worker 자동 scheduling loop 보강 필요 |
+| Phase 4 | 핵심 구현 | Mission lifecycle, dependency/병렬 dispatch, retry/reassignment, DB resource lease, startup reconciliation, safety policy(실행 전 + 실행 중 `evaluate_running`), deadline, 실행 중 원격 cancel(`RobotGateway.cancel_task`, `CANCEL_REQUESTED → CANCELLED`) | RosGrpc ACK 분리, 실행 중 원격 pause/resume, distributed worker 자동 scheduling loop 보강 필요 |
 | Phase 5 | 대부분 완료 | Plan parser, Robot registry 기반 실시간 capability catalog, tool facade, Ollama/OpenAI/Azure OpenAI/Anthropic, goal API, bounded replanning, planning metric, LangSmith plan trace | provider 실제 token usage와 자동 replanning trigger는 없음 |
-| Phase 6 | 부분 구현 | React fleet/mission/event Console, planning 문서 편집과 Dry-run, Behavior Tree 구성·검증, Mission Behavior Tree 실행(로봇별 보기), goal 입력, 승인 대기, snapshot, 직접 Task, emergency controls | 실제 지도 component, 별도 robot 상세 화면, camera polling/stream 최적화 필요 |
-| Phase 7 | Connector 구현·실기기 검증 대기 | FleetControl proto/server, 실제 `robo_claw_grpc` outbound connector, registration/telemetry, SQLite dedup/result replay, TLS/mTLS | 실제 Robot 읽기 전용 인수, AgentStatus 통합, 실제 cancel/pause/resume handler 필요 |
+| Phase 6 | 부분 구현 | React fleet/mission/event Console, planning 문서 편집과 Dry-run, Behavior Tree 구성·검증, Mission Behavior Tree 실행(로봇별 보기), goal 입력, 승인 대기, snapshot, 직접 Task, emergency controls | 실제 지도 component, 별도 robot 상세 화면, camera polling/stream 최적화, halt·취소 사유와 신규 조건 노드(`RobotOnline`·`RobotAtPose`) 표시 필요 |
+| Phase 7 | Connector 구현·실기기 검증 대기 | FleetControl proto/server, 실제 `robo_claw_grpc` outbound connector, registration/telemetry, SQLite dedup/result replay, TLS/mTLS, Robo-Claw cancel handler(ExecuteTask goal cancel + 선점 정지 스킬, `error_code=CANCELLED`, 2026-12-07) | 실제 Robot 읽기 전용 인수, AgentStatus 통합, pause/resume handler, 정지 스킬이 없는 동작(매니퓰레이션)의 취소, 실기기 cancel 검증 필요 |
 | Phase 8 | 부분 구현 | health/RBAC, Prometheus metric, optional LangSmith trace, JSON log, rate limit, event retention, backup/장애 runbook, reconnect fault test | OpenTelemetry exporter, 인증서 교체 자동화, 부하 테스트, DB restore 자동 검증 필요 |
+| Phase 9 (BT 1단계) | 구현·실기기 검증 대기 | 반응형 tick·halt 실행 엔진, 실행 중 안전 감시(E-Stop·배터리 15%·센서), 배터리 hysteresis, PPA postcondition(`Fallback[Condition, Action]`), UNKNOWN 사후조건 해소, `RobotOnline`·`RobotAtPose` 조건, 원격 취소 연동 | 실기기 halt·cancel 검증, 중단 기준(`running_battery_halt_pct`) 환경변수 노출, BT 실행 상태 영속화(현재 메모리), Console 표시 |
+| Phase 10 (BT 2단계) | 계획 | — | 대체 로봇을 `Fallback[후보 로봇]`으로 컴파일, Utility Fallback(매 tick 점수 재정렬), Stochastic BT 기반 Dry-run P(성공)·MTTS 표시, AgentOps Run Log로 스킬별 성공확률·시간 갱신 |
+| Phase 11 (BT 3단계) | 계획 | — | PA-BT 국소 확장: 실패한 조건에 대해 LLM이 후보 PPA 제안 → 결정론적 검증 → 해당 자리에만 서브트리 삽입, 조건 매개 이종 로봇 cross-tree 협업(MRBTP) |
 
-정적 RosGrpc 방식과 Robo-Claw outbound FleetControl connector가 모두 구현되어 있습니다. FleetControl connector는 fake Maestro와 실제 gRPC stream 통합 테스트까지 완료됐으며, 다음 단계는 실제 Robot 1대의 읽기 전용 인수 테스트입니다. 전체 요구사항은 [PLAN.md](PLAN.md), 최신 상세 구현 판정은 [implementation-status-20260923.md](implementation-status-20260923.md)를 참고합니다. 이전 기록은 [2026-09-18](implementation-status-20260918.md), [2026-09-22](implementation-status-20260922.md)에 있습니다.
+정적 RosGrpc 방식과 Robo-Claw outbound FleetControl connector가 모두 구현되어 있습니다. FleetControl connector는 fake Maestro와 실제 gRPC stream 통합 테스트까지 완료됐고, 2026-12-07에 Behavior Tree 반응형 실행(BT 1단계)과 로봇 측 원격 취소가 추가됐습니다. 다음 단계는 실제 Robot 1대의 읽기 전용 인수 테스트와 halt·cancel 실기기 검증입니다. Phase 9~11은 PLAN 작성 이후 추가한 BT 고도화 단계로, [PLAN.md](PLAN.md) §14에 작업·완료 기준을, 아래 [향후 개선 방향](#향후-개선-방향-behavior-tree-고도화)에 요약을 두었습니다. PLAN.md §14의 체크박스에 항목별 구현 여부를 표시했습니다. BT 1단계 수정 내역은 [docs/BT_STAGE1_REACTIVE_CHANGES.md](docs/BT_STAGE1_REACTIVE_CHANGES.md)를 참고합니다. 전체 요구사항은 [PLAN.md](PLAN.md), 최신 상세 구현 판정은 [implementation-status-20260923.md](implementation-status-20260923.md)를 참고합니다. 이전 기록은 [2026-09-18](implementation-status-20260918.md), [2026-09-22](implementation-status-20260922.md)에 있습니다.
 
 ## MVP 완료 정의 대비 현황
 
@@ -27,7 +30,7 @@ Robo-Claw Maestro는 여러 Robo-Claw 로봇을 중앙에서 모니터링하고 
 | 자연어 목표를 검증된 Mission/Task로 변환 | 조건부 충족 | Ollama/OpenAI/Azure OpenAI/Anthropic 설정 시 동작하며 fake provider 테스트 완료 |
 | capability 기반 Task 배정 | 충족 | capability·health·battery·map·pose safety policy 적용 |
 | dependency 순차 및 독립 Task 병렬 실행 | 충족 | component/E2E 테스트 포함 |
-| 성공·실패·timeout·unknown·cancel 추적 | 부분 충족 | 로컬 상태는 지원하지만 RosGrpc 원격 cancel contract가 없음 |
+| 성공·실패·timeout·unknown·cancel 추적 | 부분 충족 | FleetControl 경로는 원격 cancel과 `CANCELLED` 결과까지 추적(fake robot 테스트), UNKNOWN은 사후조건으로 해소. RosGrpc는 원격 cancel contract 없음, 실기기 검증 필요 |
 | retry budget 및 다른 Robot 재배정 | 충족 | 이전 실행 Robot 제외와 budget 테스트 포함 |
 | 중복 command 방지 | 구현·실기기 검증 대기 | Maestro DB unique key와 Robo-Claw SQLite journal/restart 테스트 완료 |
 | Robot별/Fleet emergency stop | 충족 | 병렬 실행과 부분 실패 응답 지원 |
@@ -37,7 +40,36 @@ Robo-Claw Maestro는 여러 Robo-Claw 로봇을 중앙에서 모니터링하고 
 | 실제 Robot 2대 인수 시나리오 | 미충족 | fake robot 2~3대는 검증됐지만 실제 하드웨어 인수는 별도 수행 필요 |
 | 운영·장애 대응 문서 | 충족 | `docs/OPERATIONS.md`, `docs/ROBOT_TEST_MANUAL.md`, `docs/PROTOCOL.md` |
 
-따라서 현재 상태는 **fake fleet 기준 backend MVP와 초기 Console, 실제 Robo-Claw connector 코드까지 구현됐지만 PLAN의 최종 MVP 완료 상태는 아닙니다.** 원격 cancel, AgentStatus 통합, 실기기 인수 테스트가 완료되어야 최종 MVP로 판정할 수 있습니다.
+따라서 현재 상태는 **fake fleet 기준 backend MVP와 초기 Console, 실제 Robo-Claw connector 코드까지 구현됐지만 PLAN의 최종 MVP 완료 상태는 아닙니다.** 원격 cancel은 FleetControl 경로에 구현됐으므로, 실기기 cancel 검증, AgentStatus 통합, 실기기 인수 테스트가 완료되어야 최종 MVP로 판정할 수 있습니다.
+
+## 향후 개선 방향: Behavior Tree 고도화
+
+PLAN.md의 Phase 0~8이 fleet orchestration MVP라면, Phase 9~11(PLAN.md §14에 추가)은 *Behavior Trees in Robotics and AI*(Colledanchise & Ögren)의 이론을 Maestro의 BT 실행에 단계적으로 적용하는 계획입니다. 세 단계는 누적 구조입니다. 1단계가 만든 tick·halt와 PPA 형식 위에 2단계의 대안·신뢰도가 얹히고, 3단계가 LLM과 결합한 국소 확장으로 마무리합니다.
+
+| 단계 | 핵심 이론 | Maestro 작업 | 기대 효과 | 측정 지표 | 상태 |
+| --- | --- | --- | --- | --- | --- |
+| 이전 | non-reactive BT (Remark 1.1) | LLM 계획 + 결정론적 검증 + BT 변환, 한 번 순회하며 Action 완료를 기다림 | 중앙 계획과 안전한 실행 기반 | — | 완료 |
+| **1단계 (Phase 9)** 반응형 실행 | tick·halt(§1.3), 안전 Sequence(§3.4), PPA(§3.1·§3.5) | tick runner, 실행 중 안전 감시, 원격 취소, 상태 조건 노드, 사후조건 | 미션 중 안전 보장, UNKNOWN 자동 해소, 중복 실행 제거 | halt→정지 지연, UNKNOWN 해소율, 중복 dispatch 수 | 구현·실기기 검증 대기 |
+| **2단계 (Phase 10)** 트리 내 내결함성 | Fallback 내결함성(§7.1.8), Utility BT(§4.1), Stochastic BT(9장) | 대체 로봇 `Fallback` 컴파일, 매 tick 점수 재정렬, Dry-run 성공확률·MTTS, AgentOps Run Log 연동 | 재계획 없는 복구, 실행 전 성공확률 예측 | 대체 로봇 복구율, 예측 대비 실측 성공률 오차, 수동 개입 횟수 | 계획 |
+| **3단계 (Phase 11)** PA-BT 국소 확장 | Backchaining·PA-BT(7장), MRBTP | 실패 조건 감지 → LLM 후보 PPA → 결정론적 검증 → 서브트리 삽입, 조건 매개 cross-tree 협업 | 전체 replan 감소, 이종 로봇 협업 | 전체 replan 횟수, 실패→복구 시간, 사람 승인이 필요한 확장 비율 | 계획 |
+
+**1단계 남은 항목** (2단계 착수 전 정리)
+
+- 실제 Robo-Claw에서 halt → `CancelTaskCommand` → 로봇 정지 → `CANCELLED` 흐름 검증
+- pause/resume 원격 handler (현재 일시정지는 새 Action 시작만 막음)
+- 정지 스킬이 없는 동작(매니퓰레이션)의 취소 방법
+- `running_battery_halt_pct` 환경변수 노출, BT 실행 상태 영속화(재시작 시 트리 재개)
+- Console에 halt·취소 사유와 신규 조건 노드 표시
+
+**2단계 설계 원칙**
+
+- 지금 runner 내부(`_choose_robot`)에 있는 대체 로봇 논리를 트리의 `Fallback[후보 로봇]`으로 꺼내 계획 시점에 보이게 합니다. 대체 로봇에도 승인·배터리 safety policy를 똑같이 적용합니다.
+- 실행 중 대안 전환은 1단계의 tick·halt에 의존합니다.
+
+**3단계 설계 원칙**
+
+- LLM은 실패한 조건을 달성할 **후보만** 제안하고, 기존 plan 검증기(스키마·위험도)를 통과한 것만 그 자리에 삽입합니다. 확장된 서브트리도 안전 Sequence 아래에 들어갑니다.
+- 현재의 `peer_requests` → 후속 Task 방식을 조건을 매개로 한 로봇 간 트리 확장으로 일반화합니다.
 
 ## 개발 환경
 
