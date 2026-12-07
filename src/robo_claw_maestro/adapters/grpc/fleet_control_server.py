@@ -427,6 +427,21 @@ class FleetControlHub(pb2_grpc.FleetControlServicer):
             min(self._command_timeout, 10.0),
         )
 
+    async def cancel_task(
+        self, robot_id: str, task_id: str, *, reason: str = ""
+    ) -> RemoteTaskResult:
+        del reason  # CancelTaskCommand v1 carries only the task id
+        command_id = uuid4().hex
+        return await self._command(
+            robot_id,
+            pb2.MaestroToRobot(
+                protocol_version=PROTOCOL_VERSION,
+                command_id=command_id,
+                cancel_task=pb2.CancelTaskCommand(task_id=task_id),
+            ),
+            min(self._command_timeout, 10.0),
+        )
+
 
 class FleetPreferredGateway:
     """Use an outbound FleetControl session when present, otherwise use RosGrpc."""
@@ -504,6 +519,11 @@ class FleetPreferredGateway:
 
     async def emergency_stop(self, robot_id: str) -> RemoteTaskResult:
         return await self._gateway(robot_id).emergency_stop(robot_id)
+
+    async def cancel_task(
+        self, robot_id: str, task_id: str, *, reason: str = ""
+    ) -> RemoteTaskResult:
+        return await self._gateway(robot_id).cancel_task(robot_id, task_id, reason=reason)
 
     async def close(self) -> None:
         close = getattr(self._fallback, "close", None)

@@ -202,6 +202,17 @@ class RosGrpcRobotGateway:
         except Exception as exc:
             raise RobotGatewayError(f"EmergencyStop failed for {robot_id}: {exc}") from exc
 
+    async def cancel_task(
+        self, robot_id: str, task_id: str, *, reason: str = ""
+    ) -> RemoteTaskResult:
+        """RosGrpc has no cancel RPC; report it so the tree records the gap."""
+        del reason
+        return RemoteTaskResult(
+            False,
+            f"RosGrpc has no cancel RPC for task {task_id} on {robot_id}",
+            {"error_code": "CANCEL_UNSUPPORTED"},
+        )
+
     @classmethod
     def _snapshot(cls, robot_id: str, response: Any) -> RobotStatusSnapshot:
         position = response.current_pose.position

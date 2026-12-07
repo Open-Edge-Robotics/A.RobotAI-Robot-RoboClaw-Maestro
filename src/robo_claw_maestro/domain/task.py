@@ -40,7 +40,13 @@ _ALLOWED_TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
         {TaskStatus.READY, TaskStatus.CANCEL_REQUESTED, TaskStatus.TIMED_OUT}
     ),
     TaskStatus.READY: frozenset(
-        {TaskStatus.ASSIGNED, TaskStatus.CANCEL_REQUESTED, TaskStatus.TIMED_OUT}
+        {
+            TaskStatus.ASSIGNED,
+            TaskStatus.CANCEL_REQUESTED,
+            TaskStatus.TIMED_OUT,
+            # A PPA postcondition already holds: the goal is met without dispatching.
+            TaskStatus.SUCCEEDED,
+        }
     ),
     TaskStatus.ASSIGNED: frozenset(
         {
@@ -178,6 +184,31 @@ class Task:
     def pull_events(self) -> list[DomainEvent]:
         events, self._events = self._events, []
         return events
+
+    def mark_satisfied(self, reason: str) -> None:
+        """Record that the task's postcondition holds, so its goal is already met.
+
+        Used for PPA trees (book §3.1/§3.5): a waiting, failed or ``UNKNOWN`` task whose
+        postcondition is observed true becomes SUCCEEDED without (re)dispatching. A task
+        still in flight cannot be marked; its own result decides.
+        """
+        if self.status is TaskStatus.SUCCEEDED:
+            return
+        if self.status in {
+            TaskStatus.CREATED,
+            TaskStatus.BLOCKED,
+            TaskStatus.FAILED,
+            TaskStatus.TIMED_OUT,
+        }:
+            self.transition_to(TaskStatus.READY)
+        if self.status not in {TaskStatus.READY, TaskStatus.UNKNOWN}:
+            raise InvalidTaskTransition(
+                f"task {self.task_id} cannot be marked satisfied from {self.status}"
+            )
+        self.transition_to(TaskStatus.SUCCEEDED)
+        self.result = {"satisfied_by_postcondition": True, "reason": reason}
+        self.error_code = ""
+        self.error_message = ""
 
     def assign(self, robot_id: str) -> None:
         if not robot_id.strip():

@@ -20,7 +20,9 @@ from typing import Any
 
 COMPOSITES = {"Sequence", "Fallback", "Parallel"}
 LEAVES = {"Action", "Condition", "AlwaysSuccess", "SleepBetweenCycles"}
-CONDITIONS = {"CheckBatterySufficient"}
+CONDITIONS = {"CheckBatterySufficient", "RobotOnline", "RobotAtPose"}
+# Percentage points between the battery guard's trip level and its resume level.
+BATTERY_HYSTERESIS_PCT = 10
 MAX_NODES = 500
 MAX_DEPTH = 32
 MAX_DOCUMENT_BYTES = 256 * 1024
@@ -39,15 +41,36 @@ class TreeIssue:
 
 
 def _action(task: dict[str, Any]) -> dict[str, Any]:
-    leaf = {
+    params = dict(task.get("params", {}))
+    postcondition = params.pop("postcondition", None)
+    leaf: dict[str, Any] = {
         "type": "Action",
         "name": task["task_id"],
         "robot_id": task.get("assigned_robot_id", ""),
         "skill": task.get("skill_name", ""),
-        "params": dict(task.get("params", {})),
+        "params": params,
         "timeout_sec": task.get("timeout_sec", 300),
         "max_attempts": task.get("max_attempts", 1),
     }
+    if isinstance(postcondition, dict):
+        # PPA (book §3.1/§3.5): Fallback[postcondition, Action]. When the goal already
+        # holds the Action is skipped; the Action keeps the spec to resolve UNKNOWN.
+        leaf["postcondition"] = postcondition
+        leaf = {
+            "type": "Fallback",
+            "name": f"{task['task_id']}-ppa",
+            "children": [
+                {
+                    "type": "Condition",
+                    "name": f"{task['task_id']} 사후조건",
+                    "condition": postcondition.get("condition"),
+                    "robot_id": postcondition.get("robot_id", ""),
+                    "params": dict(postcondition.get("params") or {}),
+                    "satisfies": task["task_id"],
+                },
+                leaf,
+            ],
+        }
     if task.get("on_failure") == "continue":
         # Robo-Claw idiom for "never fail the parent": Fallback[work, AlwaysSuccess].
         return {
@@ -141,7 +164,10 @@ def plan_to_tree(
                 "name": f"{robot_id} battery",
                 "condition": "CheckBatterySufficient",
                 "robot_id": robot_id,
-                "params": {"min_pct": battery_guard_pct},
+                "params": {
+                    "min_pct": battery_guard_pct,
+                    "resume_pct": min(100, battery_guard_pct + BATTERY_HYSTERESIS_PCT),
+                },
             }
             for robot_id in robots
         ]
@@ -306,6 +332,8 @@ def validate_tree(document: dict[str, Any], robot_skills: dict[str, set[str]]) -
                 )
             if node.get("robot_id") and node["robot_id"] not in robot_skills:
                 issues.append(TreeIssue(label, "error", f"알 수 없는 로봇: {node['robot_id']}"))
+            for message in _condition_param_errors(node):
+                issues.append(TreeIssue(label, "error", message))
         elif kind == "SleepBetweenCycles" and not float(node.get("interval_sec") or 0) > 0:
             issues.append(TreeIssue(label, "error", "interval_sec > 0이 필요합니다."))
 
@@ -315,6 +343,38 @@ def validate_tree(document: dict[str, Any], robot_skills: dict[str, set[str]]) -
             TreeIssue("root", "warning", "반복 실행인데 SleepBetweenCycles 노드가 없습니다.")
         )
     return issues
+
+
+def _condition_param_errors(node: dict[str, Any]) -> list[str]:
+    params = node.get("params") or {}
+    if not isinstance(params, dict):
+        return ["params는 객체여야 합니다."]
+    kind = node.get("condition")
+    errors: list[str] = []
+    if kind in {"RobotOnline", "RobotAtPose"} and not node.get("robot_id"):
+        errors.append(f"{kind}에는 robot_id가 필요합니다.")
+    if kind == "RobotAtPose":
+        try:
+            float(params["x"])
+            float(params["y"])
+        except (KeyError, TypeError, ValueError):
+            errors.append("RobotAtPose에는 숫자 x, y가 필요합니다.")
+        if "radius" in params and not _positive(params["radius"]):
+            errors.append("radius는 0보다 커야 합니다.")
+    if kind == "CheckBatterySufficient" and "resume_pct" in params:
+        try:
+            if float(params["resume_pct"]) < float(params.get("min_pct", 20)):
+                errors.append("resume_pct는 min_pct 이상이어야 합니다.")
+        except (TypeError, ValueError):
+            errors.append("min_pct와 resume_pct는 숫자여야 합니다.")
+    return errors
+
+
+def _positive(value: Any) -> bool:
+    try:
+        return float(value) > 0
+    except (TypeError, ValueError):
+        return False
 
 
 def _contains(node: Any, kind: str) -> bool:

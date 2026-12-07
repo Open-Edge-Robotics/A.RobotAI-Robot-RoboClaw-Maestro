@@ -200,7 +200,7 @@ Console의 **Behavior Tree** 탭에서 단일 스킬 Plan을 Behavior Tree로 �
 | `Fallback` | 첫 성공에서 종료, 모두 실패하면 실패 |
 | `Parallel` | 자식을 동시에, `success_count`개 성공하면 성공 |
 | `Action` | 로봇 하나의 스킬 호출 (`robot_id`, `skill`, `params`, `timeout_sec`, `max_attempts`) |
-| `Condition` | 조건 검사. 현재 `CheckBatterySufficient`(`min_pct`) |
+| `Condition` | 조건 검사. `CheckBatterySufficient`(`min_pct`, 선택 `resume_pct`: 한 번 실패한 뒤에는 이 값 이상이어야 다시 통과), `RobotOnline`, `RobotAtPose`(`x`, `y`, 선택 `radius`·`map_id`) |
 | `AlwaysSuccess` | 항상 성공 (Robo-Claw의 `CycleDone` 관용구) |
 | `SleepBetweenCycles` | 반복 사이클 사이 대기 |
 
@@ -209,7 +209,8 @@ Console의 **Behavior Tree** 탭에서 단일 스킬 Plan을 Behavior Tree로 �
    - `depends_on`으로 이어진 Task 묶음(체인)마다 단계(stage)를 `Sequence`로, 같은 단계는 `Parallel`(모두 성공)로 묶습니다.
    - 서로 의존하지 않는 체인이 여럿이면 `Parallel(Independent chains)` 아래에 나란히 둡니다. 한 체인(예: 한 로봇)이 실패해도 다른 체인은 취소되지 않습니다.
    - `on_failure: continue`인 Task는 `Fallback[Action, AlwaysSuccess]`로 감쌉니다.
-   - 배정된 로봇마다 배터리 `Condition`(기본 20%)을 앞에 둡니다.
+   - 배정된 로봇마다 배터리 `Condition`(기본 20%, 재통과 30%)을 앞에 둡니다.
+   - Task `params.postcondition`이 있으면 `Fallback[사후조건 Condition, Action]`(PPA)으로 감쌉니다. 사후조건이 이미 참이면 Action을 보내지 않고 Task를 성공으로 기록합니다. `postcondition`은 로봇 스킬 인자로 보내지 않습니다.
    - `repeat`이 있으면 `Sequence[배터리 조건…, Fallback[CycleWork, CycleDone], SleepBetweenCycles]` 형태가 됩니다. Robo-Claw `autonomous_act` patrol 트리와 같은 구조입니다.
 3. 트리에서 노드를 선택해 자식 추가, 삭제, 위/아래 이동, 속성(로봇, 스킬, params 등) 수정을 합니다. 전체 구조는 **JSON 편집**에서도 고칠 수 있습니다.
 4. 편집할 때마다 자동으로 검증합니다. 노드 구조, `Parallel.success_count`, 로봇 존재 여부, **로봇이 해당 스킬을 가졌는지**(연결 로봇 + `robots.md` 프로필 기준)를 확인하고 오류 노드를 빨간 테두리로 표시합니다.
@@ -224,14 +225,17 @@ Console의 **Behavior Tree** 탭에서 단일 스킬 Plan을 Behavior Tree로 �
 Mission 카드의 **Behavior Tree (로봇별)**에서 로봇마다 자기 노드만 남긴 트리와 노드별 실행 상태를 봅니다. **BT 실행**을 누르면 다음처럼 동작합니다.
 
 - **Maestro가 전체 트리를 실행**합니다. 로봇에 트리를 보내지 않습니다. 로봇은 외부 트리를 받는 명령이 없고, 단계가 로봇 사이에 걸쳐 있으면(A·B가 끝나야 C) 조율이 Maestro에 있어야 하기 때문입니다.
-- `Action`은 이름이 같은 Mission Task를 실행합니다. 지정 로봇에 `ExecuteSkill`(skill + params)로 보내고 결과를 기다립니다. Robo-Claw 쪽 변경은 필요 없습니다.
+- 트리는 **반응형(reactive)**으로 실행합니다. 루트를 `poll_sec`(기본 1초)마다 tick하고, `Action`은 백그라운드에서 실행되는 동안 `RUNNING`을 반환합니다. `Condition`은 매 tick 다시 평가하므로, 실행 중인 Action 왼쪽의 조건이 거짓이 되면 그 `Sequence`가 실패하고 실행 중인 Action을 halt합니다. 한 번 끝난 Action의 결과는 그 사이클 동안 유지되어 두 번 보내지 않습니다.
+- `Action`은 이름이 같은 Mission Task를 실행합니다. 지정 로봇에 `ExecuteSkill`(skill + params)로 보내고 결과를 기다립니다.
+- 명령이 로봇에서 실행되는 동안 매 tick **실행 중 안전 검사**를 합니다. E-Stop 상태, 필요 센서 이상, 이동 스킬의 배터리가 **중단 기준(기본 15%)** 미만이면 halt합니다. 시작 기준(20%)보다 낮은 중단 기준은 경계값에서 시작·중단이 반복되지 않게 하는 히스테리시스입니다. 연결이 끊긴 경우는 halt하지 않고 기존처럼 `UNKNOWN`으로 처리합니다.
+- halt된 Action이 로봇에서 실행 중이면 `cancel_task`(FleetControl `CancelTaskCommand`)를 보내고 `task.cancel_requested` 이벤트에 수락 여부를 남깁니다. Robo-Claw 커넥터(2026-12-07 이후)는 ExecuteTask goal cancel과 선점 정지 스킬로 실행을 멈추고, 취소된 명령은 `error_code=CANCELLED`로 끝나 Task가 `CANCELLED`가 됩니다. RosGrpc와 이전 Robo-Claw는 `CANCEL_UNSUPPORTED`로 기록되며, 이 경우 로봇 결과가 돌아올 때까지 기다립니다.
 - 지정 로봇이 safety policy를 통과하지 못하면 같은 스킬을 가진 안전한 로봇으로 대체합니다. Task에 `preferred_robot_id`가 있으면 대체하지 않고 그 Action을 실패 처리합니다.
-- 같은 로봇의 Action은 한 번에 하나씩 실행합니다. `max_attempts`만큼 재시도하지만, 결과를 알 수 없는 `UNKNOWN`은 재전송하지 않습니다.
+- 같은 로봇의 Action은 한 번에 하나씩 실행합니다. `max_attempts`만큼 재시도하지만, 결과를 알 수 없는 `UNKNOWN`은 재전송하지 않습니다. 사후조건이 있는 Task는 `UNKNOWN`이 되면 사후조건을 확인해 참이면 성공으로 해소합니다(`task.unknown_resolved`).
 - 실패한 Task에 의존하던 Task는 실행되지 않고 `CANCELLED`가 됩니다. 의존하지 않는 체인은 끝까지 실행됩니다.
 - Mission 결과: 모두 성공하면 `SUCCEEDED`, 일부만 성공하면(건너뛴 `continue` Task 포함) `PARTIALLY_SUCCEEDED`, 성공한 Task가 하나도 없으면 `FAILED`입니다.
 - 이동 스킬은 배터리 20% 미만이거나 배터리를 모르면 거부됩니다. 이 검사는 safety policy라 목표 문장으로는 건너뛸 수 없습니다. 배터리 센서가 고장 난 로봇은 `MAESTRO_BATTERY_EXEMPT_ROBOTS=Former0047`(쉼표 구분)로 지정해 이 검사만 건너뜁니다. 실제 배터리를 사람이 확인할 때만 사용하세요.
 - `repeat`가 있으면 사이클마다 Task를 다시 `CREATED`로 돌리고 새 idempotency key로 실행합니다. `max_cycles` 0은 취소할 때까지 반복합니다.
-- **일시정지**는 다음 노드로 넘어가지 않게 하고, **재개**는 이어서 실행합니다. **취소**는 남은 Task를 취소하며, 로봇이 이미 수행 중인 Action은 끝날 때까지 기다립니다. 원격 취소는 지원하지 않습니다.
+- **일시정지**는 tick을 멈춰 새 Action을 시작하지 않고(이미 로봇에서 실행 중인 명령은 계속됩니다), **재개**는 이어서 실행합니다. **취소**는 남은 Task를 취소하고 실행 중인 Action을 halt해 로봇에 취소를 보냅니다. 로봇이 취소를 지원하지 않으면 그 Action이 끝날 때까지 기다립니다.
 - BT 실행 중에는 **1회 실행**과 replan이 `409`로 거부됩니다.
 - **동료 작업은 Maestro를 거칩니다.** Robo-Claw 로봇은 Maestro 관제 중(`MAESTRO_IP` 설정, 또는 `RC_PEER_HANDOFF_MODE=report`)에 `tidy_home`에서 동료를 직접 부르지 않고, 정리를 마친 뒤 결과의 `peer_requests`로 "동료 작업 필요"를 보고합니다. Maestro는 요청마다 후속 Task(`<원래 Task>-peer-<n>`)를 만들어 제안된 동료 로봇에 보냅니다.
   - 후속 Task는 항상 사람 승인 후 실행합니다(승인 대기에 동료 작업 요청으로 표시). 이동 작업으로 취급해 배터리 정책도 적용합니다. 제안 동료가 없거나 사용할 수 없으면 다른 로봇으로 대체하지 않습니다.

@@ -7,6 +7,7 @@ tests use :class:`FakeRobotGateway`.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -102,6 +103,10 @@ class RobotGateway(Protocol):
 
     async def emergency_stop(self, robot_id: str) -> RemoteTaskResult: ...
 
+    async def cancel_task(
+        self, robot_id: str, task_id: str, *, reason: str = ""
+    ) -> RemoteTaskResult: ...
+
 
 class FakeRobotGateway:
     """Deterministic in-memory gateway for component and integration tests."""
@@ -113,6 +118,22 @@ class FakeRobotGateway:
         self.emergency_stops: list[str] = []
         self.fail_commands_for: set[str] = set()
         self.unavailable: set[str] = set()
+        # Commands for these robots stay in flight until release() or a cancel.
+        self.hold_commands_for: set[str] = set()
+        self.cancel_supported = True
+        self.cancelled_tasks: list[dict[str, Any]] = []
+        self._held: dict[str, tuple[str, asyncio.Event]] = {}
+        self._cancel_requested: set[str] = set()
+
+    def release(self, robot_id: str | None = None) -> None:
+        """Let held commands finish (all robots, or one)."""
+        if robot_id is None:
+            self.hold_commands_for.clear()
+        else:
+            self.hold_commands_for.discard(robot_id)
+        for owner, event in list(self._held.values()):
+            if robot_id is None or owner == robot_id:
+                event.set()
 
     def add_robot(self, snapshot: RobotStatusSnapshot) -> None:
         self._statuses[snapshot.robot_id] = snapshot
@@ -167,6 +188,16 @@ class FakeRobotGateway:
             "correlation_id": correlation_id,
         }
         self.executed_tasks.append(record)
+        if robot_id in self.hold_commands_for:
+            event = asyncio.Event()
+            self._held[task_id] = (robot_id, event)
+            try:
+                await event.wait()
+            finally:
+                self._held.pop(task_id, None)
+            if task_id in self._cancel_requested:
+                self._cancel_requested.discard(task_id)
+                return RemoteTaskResult(False, "cancelled by maestro", {"code": "CANCELLED"})
         if robot_id in self.fail_commands_for:
             return RemoteTaskResult(False, "fake remote failure", {"code": "FAKE_FAILURE"})
         return RemoteTaskResult(True, "fake task completed", {"task_id": task_id})
@@ -224,3 +255,21 @@ class FakeRobotGateway:
             health_issues=current.health_issues,
         )
         return RemoteTaskResult(True, "emergency stop accepted")
+
+    async def cancel_task(
+        self, robot_id: str, task_id: str, *, reason: str = ""
+    ) -> RemoteTaskResult:
+        if not await self.ping(robot_id):
+            raise RobotUnavailable(f"robot unavailable: {robot_id}")
+        self.cancelled_tasks.append({"robot_id": robot_id, "task_id": task_id, "reason": reason})
+        if not self.cancel_supported:
+            return RemoteTaskResult(
+                False,
+                f"cancel is not supported for task {task_id}",
+                {"error_code": "CANCEL_UNSUPPORTED"},
+            )
+        held = self._held.get(task_id)
+        if held is not None:
+            self._cancel_requested.add(task_id)
+            held[1].set()
+        return RemoteTaskResult(True, "cancel accepted")

@@ -249,7 +249,7 @@ FleetControl 계약에는 자연어 `ExecuteTaskCommand`, 지정 스킬 `Execute
 
 `CommandAck.accepted=true`는 명령 수락일 뿐 성공이 아니다. 작업 완료는 `TaskUpdate`의 최종 상태와 결과로 판단한다. Snapshot도 요청-결과 경로로 제공되며 연속 카메라 영상 stream은 아니다.
 
-현재 Maestro의 Mission 취소는 원격 CancelTask 실행을 보장하지 않는다. Proto에 메시지가 있다는 사실과 실제 Robo-Claw handler·Mission 연동의 완료 여부는 구별해야 한다.
+Maestro BT runner는 halt와 Mission 취소 때 CancelTask를 보낸다. Robo-Claw handler는 ExecuteTask goal cancel과 선점 정지 스킬로 실행을 멈추고 취소된 명령을 `error_code=CANCELLED`로 끝낸다. 정지 스킬이 없는 동작은 멈추지 못하며, 실기 검증은 아직 하지 않았다.
 
 ### 4.6 재연결 및 결과 재전송
 
@@ -396,7 +396,7 @@ Timeout은 대기 시간이 끝났다는 의미이지 로봇이 멈췄다는 의
 
 BT 일시정지는 다음 checkpoint 이후의 진행을 막는 방식이다. 이미 로봇에서 실행 중인 스킬을 원격으로 pause하지 않는다. 재개는 Maestro의 다음 노드 진행을 이어간다.
 
-Mission 취소는 남은 Task를 취소하고 진행 중 Task를 `CANCEL_REQUESTED`로 둔다. 이미 실행 중인 Action은 원격 결과가 돌아올 때까지 기다릴 수 있다. 따라서 **취소는 물리 정지 명령이 아니다.** FleetControl Proto의 CancelTask 정의와 실제 원격 cancel/pause/resume 지원은 별도로 검증해야 한다.
+Mission 취소는 남은 Task를 취소하고 진행 중 Task를 `CANCEL_REQUESTED`로 둔다. BT 실행 중이면 실행 중인 Action을 halt하고 FleetControl `CancelTaskCommand`를 보낸다. Robo-Claw 커넥터는 goal cancel과 선점 정지 스킬로 실행을 멈춘다. RosGrpc와 정지 스킬이 없는 동작은 원격 결과가 돌아올 때까지 기다릴 수 있으므로 **취소가 항상 물리 정지를 보장하지는 않는다.** 실기기 검증이 남아 있다.
 
 ### 6.6 로봇별 및 Fleet 전체 긴급 정지
 

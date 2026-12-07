@@ -64,3 +64,41 @@ def test_retry_resets_assignment_and_progress():
 def test_task_rejects_self_dependency():
     with pytest.raises(ValueError, match="itself"):
         make_task(depends_on={"task-1"})
+
+
+def test_satisfied_postcondition_marks_a_waiting_task_succeeded_without_dispatch():
+    task = make_task()
+
+    task.mark_satisfied("RobotAtPose 충족")
+
+    assert task.status is TaskStatus.SUCCEEDED
+    assert task.attempt_count == 0
+    assert task.result == {"satisfied_by_postcondition": True, "reason": "RobotAtPose 충족"}
+
+
+def test_satisfied_postcondition_resolves_a_failed_or_unknown_task():
+    failed = make_task()
+    failed.transition_to(TaskStatus.READY)
+    failed.assign("robot-a")
+    failed.start_attempt()
+    failed.transition_to(TaskStatus.FAILED)
+    failed.mark_satisfied("ok")
+    assert failed.status is TaskStatus.SUCCEEDED
+
+    unknown = make_task(task_id="task-2")
+    unknown.transition_to(TaskStatus.READY)
+    unknown.assign("robot-a")
+    unknown.start_attempt()
+    unknown.transition_to(TaskStatus.UNKNOWN)
+    unknown.mark_satisfied("ok")
+    assert unknown.status is TaskStatus.SUCCEEDED
+
+
+def test_a_running_task_cannot_be_marked_satisfied():
+    task = make_task()
+    task.transition_to(TaskStatus.READY)
+    task.assign("robot-a")
+    task.start_attempt()
+
+    with pytest.raises(InvalidTaskTransition):
+        task.mark_satisfied("too early")

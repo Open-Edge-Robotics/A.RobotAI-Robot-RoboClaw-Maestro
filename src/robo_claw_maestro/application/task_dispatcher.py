@@ -49,6 +49,7 @@ _ROUTING_PARAMS = frozenset(
         "followup_of",
         "requires_approval",
         "peer_request",
+        "postcondition",
     }
 )
 
@@ -189,7 +190,9 @@ class TaskDispatcher:
             # The mission was cancelled while the robot was still working.
             task.result = dict(remote_result.result)
             task.error_message = remote_result.message
-            task.transition_to(TaskStatus.CANCELLED if remote_result.success else TaskStatus.FAILED)
+            code = remote_result.result.get("code") or remote_result.result.get("error_code")
+            cancelled = remote_result.success or code == "CANCELLED"
+            task.transition_to(TaskStatus.CANCELLED if cancelled else TaskStatus.FAILED)
         elif remote_result.success:
             task.result = dict(remote_result.result)
             task.transition_to(TaskStatus.SUCCEEDED)
@@ -200,6 +203,18 @@ class TaskDispatcher:
         robot.current_task_id = None
         self._record_result(task.status)
         return DispatchResult(task.task_id, robot_id, command, remote_result)
+
+    async def cancel(self, task: Task, robot_id: str, *, reason: str = "") -> RemoteTaskResult:
+        """Ask the robot to stop ``task``; the task's own result still decides its state.
+
+        A halt from the behavior tree calls this while the dispatch is in flight. Robots
+        that do not support cancel answer ``CANCEL_UNSUPPORTED``; transport errors are
+        returned as a failed result so the tree can record them without raising.
+        """
+        try:
+            return await self._gateway.cancel_task(robot_id, task.task_id, reason=reason)
+        except Exception as exc:  # noqa: BLE001 - reported, never raised into the tree
+            return RemoteTaskResult(False, str(exc), {"error_code": "CANCEL_TRANSPORT_ERROR"})
 
     def requires_approval(self, task: Task, robot) -> bool:
         """Dangerous skills and tasks flagged ``requires_approval`` need a human approval."""

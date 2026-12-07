@@ -154,3 +154,66 @@ def test_fleet_control_rejects_unsupported_protocol():
         await server.stop()
 
     asyncio.run(scenario())
+
+
+def test_fleet_control_cancel_task_sends_cancel_command_and_maps_the_reply():
+    async def scenario():
+        hub = FleetControlHub(RobotRegistry(FakeRobotGateway()), command_timeout_sec=2)
+        server = FleetControlServer(hub, host="127.0.0.1", port=0)
+        await server.start()
+        channel = grpc.aio.insecure_channel(server.address)
+        stub = pb2_grpc.FleetControlStub(channel)
+        outbound = asyncio.Queue()
+
+        async def robot_messages():
+            while True:
+                message = await outbound.get()
+                if message is None:
+                    return
+                yield message
+
+        def envelope(**payload):
+            return pb2.RobotToMaestro(
+                protocol_version="1", robot_id="robot-1", session_id="boot-1", **payload
+            )
+
+        await outbound.put(
+            envelope(
+                register=pb2.Register(
+                    session_id="boot-1",
+                    descriptor=pb2.RobotDescriptor(robot_id="robot-1", display_name="Robot One"),
+                )
+            )
+        )
+        call = stub.Connect(robot_messages())
+        assert (await call.read()).registration_result.accepted
+
+        async def robot_worker():
+            command = await call.read()
+            assert command.WhichOneof("payload") == "cancel_task"
+            assert command.cancel_task.task_id == "task-9"
+            await outbound.put(
+                envelope(
+                    task_update=pb2.TaskUpdate(
+                        command_id=command.command_id,
+                        task_id="task-9",
+                        status="FAILED",
+                        message="cancel is not supported for task task-9",
+                        error_code="CANCEL_UNSUPPORTED",
+                    )
+                )
+            )
+
+        worker = asyncio.create_task(robot_worker())
+        result = await hub.cancel_task("robot-1", "task-9", reason="halted by tree")
+        await worker
+
+        assert result.success is False
+        assert result.result["error_code"] == "CANCEL_UNSUPPORTED"
+
+        await outbound.put(None)
+        call.cancel()
+        await channel.close()
+        await server.stop()
+
+    asyncio.run(scenario())

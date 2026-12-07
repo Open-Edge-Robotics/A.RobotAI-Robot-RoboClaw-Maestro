@@ -109,6 +109,11 @@ class LazyRosGrpcRobotGateway:
     async def emergency_stop(self, robot_id: str) -> RemoteTaskResult:
         return await self._client().emergency_stop(robot_id)
 
+    async def cancel_task(
+        self, robot_id: str, task_id: str, *, reason: str = ""
+    ) -> RemoteTaskResult:
+        return await self._client().cancel_task(robot_id, task_id, reason=reason)
+
     async def close(self) -> None:
         if self._channel is not None:
             await self._channel.close()
@@ -200,6 +205,11 @@ class MultiRobotGateway:
 
     async def emergency_stop(self, robot_id: str) -> RemoteTaskResult:
         return await self._get(robot_id).emergency_stop(robot_id)
+
+    async def cancel_task(
+        self, robot_id: str, task_id: str, *, reason: str = ""
+    ) -> RemoteTaskResult:
+        return await self._get(robot_id).cancel_task(robot_id, task_id, reason=reason)
 
     async def close(self) -> None:
         for gateway in self._gateways.values():

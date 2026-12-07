@@ -51,6 +51,10 @@ class FleetScheduler:
         """Return the safety-policy decision for running ``task`` on ``robot``."""
         return _evaluate_candidate(self._safety, robot, task)
 
+    def evaluate_running(self, robot: Robot, task: Task):
+        """Return whether a command already running ``task`` on ``robot`` may continue."""
+        return self._safety.evaluate_running(robot, task)
+
     @traceable(
         run_type="chain",
         name="score_robot_candidates",

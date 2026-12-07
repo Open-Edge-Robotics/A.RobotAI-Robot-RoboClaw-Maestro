@@ -147,3 +147,86 @@ def test_store_round_trip_and_name_rules(tmp_path):
     store.delete("daily-tidy")
     with pytest.raises(UnknownTree):
         store.get("daily-tidy")
+
+
+def test_postcondition_task_becomes_a_ppa_fallback_with_a_linked_condition():
+    post = {"condition": "RobotAtPose", "robot_id": "r1", "params": {"x": 1, "y": 2}}
+    tree = plan_to_tree(
+        name="ppa",
+        goal="go",
+        tasks=[
+            {
+                "task_id": "go",
+                "stage": 1,
+                "depends_on": [],
+                "assigned_robot_id": "r1",
+                "skill_name": "navigate_to",
+                "params": {"target_name": "거실", "postcondition": post},
+            }
+        ],
+        repeat=None,
+        battery_guard_pct=None,
+    )
+
+    node = tree["root"]["children"][0]
+    assert node["type"] == "Fallback"
+    condition, action = node["children"]
+    assert condition["type"] == "Condition"
+    assert condition["condition"] == "RobotAtPose"
+    assert condition["satisfies"] == "go"
+    assert action["type"] == "Action"
+    assert action["postcondition"] == post
+    # The postcondition is a Maestro hint, never a robot skill argument.
+    assert "postcondition" not in action["params"]
+    assert validate_tree(tree, {"r1": {"navigate_to"}}) == []
+
+
+def test_battery_guard_carries_a_resume_threshold_for_hysteresis():
+    tree = plan_to_tree(
+        name="guard",
+        goal="go",
+        tasks=[
+            {
+                "task_id": "go",
+                "stage": 1,
+                "depends_on": [],
+                "assigned_robot_id": "r1",
+                "skill_name": "navigate_to",
+                "params": {},
+            }
+        ],
+        repeat=None,
+        battery_guard_pct=20,
+    )
+
+    guard = tree["root"]["children"][0]
+    assert guard["params"] == {"min_pct": 20, "resume_pct": 30}
+
+
+def test_validation_accepts_new_conditions_and_rejects_bad_parameters():
+    tree = {
+        "root": {
+            "type": "Sequence",
+            "children": [
+                {"type": "Condition", "condition": "RobotOnline", "robot_id": "r1"},
+                {
+                    "type": "Condition",
+                    "condition": "RobotAtPose",
+                    "robot_id": "r1",
+                    "params": {"x": 1.0},
+                },
+                {
+                    "type": "Condition",
+                    "condition": "CheckBatterySufficient",
+                    "robot_id": "r1",
+                    "params": {"min_pct": 30, "resume_pct": 20},
+                },
+            ],
+        }
+    }
+    issues = validate_tree(tree, {"r1": set()})
+    messages = " ".join(issue.message for issue in issues)
+
+    assert "root.0" not in " ".join(issue.path for issue in issues)
+    assert "x, y" in messages
+    assert "resume_pct" in messages

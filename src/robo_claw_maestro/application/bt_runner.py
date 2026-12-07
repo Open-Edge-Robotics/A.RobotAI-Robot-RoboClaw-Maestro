@@ -5,6 +5,15 @@ is dispatched to its robot through :class:`TaskDispatcher` (``ExecuteSkill`` for
 tasks). Robots therefore run exactly the planned skills while Maestro keeps the
 cross-robot ordering (Sequence stages, Parallel stages, Fallback recovery, repeat loop).
 
+The tree is reactive (book "Behavior Trees in Robotics and AI" §1.3): the root is ticked
+every ``poll_sec`` while Actions run in the background and report ``RUNNING``.
+Conditions are re-evaluated on every tick, so a Condition left of a running Action that
+turns false makes its Sequence fail and the running Action is halted (§3.4). While a
+command is in flight the runtime safety monitor also re-checks the robot each tick
+(E-stop, failed sensors, battery below the halt level). A halt sends ``cancel_task`` to
+the robot; the task's own result still decides its final state. Finished Actions keep
+their result for the rest of the cycle, so they are never dispatched twice.
+
 While a tree run is active it is the only writer of its mission: pause, resume and
 cancel requests for that mission must go through this runner.
 """
@@ -12,6 +21,7 @@ cancel requests for that mission must go through this runner.
 from __future__ import annotations
 
 import asyncio
+import math
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -21,7 +31,9 @@ from typing import Any
 from robo_claw_maestro.agent.behavior_tree import plan_to_tree, validate_tree
 from robo_claw_maestro.domain.event import DomainEvent
 from robo_claw_maestro.domain.mission import Mission, MissionStatus
-from robo_claw_maestro.domain.task import Task, TaskStatus
+from robo_claw_maestro.domain.policies import battery_guard
+from robo_claw_maestro.domain.robot import RobotConnectionState
+from robo_claw_maestro.domain.task import InvalidTaskTransition, Task, TaskStatus
 
 from .approval_service import ApprovalService
 from .mission_orchestrator import MissionOrchestrator
@@ -69,6 +81,26 @@ class TreeRunConflict(ValueError):
 
 
 @dataclass(slots=True)
+class ActionHandle:
+    """One Action leaf running in the background between ticks."""
+
+    path: str
+    task_id: str
+    future: asyncio.Future[tuple[str, dict[str, Any]]] | None = None
+    robot_id: str = ""
+    in_flight: bool = False  # a command is on the robot right now
+    halted: bool = False
+    halt_reason: str = ""
+
+    @property
+    def done(self) -> bool:
+        return self.future is not None and self.future.done()
+
+    def stop_message(self) -> str:
+        return f"중단됨: {self.halt_reason}" if self.halted else "취소됨"
+
+
+@dataclass(slots=True)
 class TreeRun:
     mission_id: str
     mission: Mission
@@ -80,10 +112,24 @@ class TreeRun:
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     finished_at: datetime | None = None
     nodes: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Reactive execution state (cleared per cycle except the condition hysteresis).
+    actions: dict[str, ActionHandle] = field(default_factory=dict)
+    memo: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
+    sleep_left: dict[str, float] = field(default_factory=dict)
+    guard_tripped: dict[str, bool] = field(default_factory=dict)
+    background: set[asyncio.Future[Any]] = field(default_factory=set)
 
     @property
     def active(self) -> bool:
         return self.status == RUNNING
+
+    def mark_running(self, path: str, **detail: Any) -> None:
+        """Mark a node RUNNING on a tick without resetting its start time or approval state."""
+        entry = self.nodes.get(path)
+        if entry is not None and entry.get("status") in {RUNNING, WAITING_APPROVAL}:
+            entry.update({"cycle": self.cycle, **detail})
+            return
+        self.mark(path, RUNNING, **detail)
 
     def mark(self, path: str, status: str, **detail: Any) -> None:
         entry = self.nodes.setdefault(path, {})
@@ -249,7 +295,7 @@ class MissionTreeRunner:
     def cancel(self, mission_id: str) -> Mission:
         run = self._active(mission_id)
         MissionOrchestrator.apply_cancel(run.mission)
-        run.message = "취소 요청됨: 실행 중인 Action이 끝나면 멈춥니다."
+        run.message = "취소 요청됨: 실행 중인 Action을 halt하고 로봇에 취소를 보냅니다."
         self._orchestrator.persist(run.mission)
         return run.mission
 
@@ -284,10 +330,12 @@ class MissionTreeRunner:
         try:
             while True:
                 run.last_cycle = not repeating or (max_cycles > 0 and run.cycle >= max_cycles)
-                result = await self._tick(root, "root", run)
+                result = await self._run_cycle(root, run)
                 if result != SUCCESS or run.last_cycle or self._stopping(run):
                     break
                 run.cycle += 1
+                run.memo.clear()
+                run.sleep_left.clear()
                 _drop_followups(run.mission)
                 for task in run.mission.tasks.values():
                     task.reset_for_cycle(run.cycle)
@@ -295,6 +343,9 @@ class MissionTreeRunner:
                 self._orchestrator.persist(run.mission)
             self._finish(run, result)
         except asyncio.CancelledError:
+            for handle in run.actions.values():
+                if handle.future is not None:
+                    handle.future.cancel()
             run.status, run.message = "CANCELLED", "Maestro 종료로 실행이 중단되었습니다."
             run.finished_at = datetime.now(UTC)
             self._orchestrator.persist(run.mission)
@@ -307,6 +358,38 @@ class MissionTreeRunner:
         finally:
             self._tasks.pop(run.mission_id, None)
 
+    async def _run_cycle(self, root: dict[str, Any], run: TreeRun) -> str:
+        """Tick the root every poll period until it returns SUCCESS or FAILURE."""
+        while True:
+            while run.mission.status is MissionStatus.PAUSED:
+                await self._sleep(self._poll)  # running Actions continue; nothing new starts
+            if self._stopping(run):
+                self._halt_under(run, "root", "미션 취소 요청")
+                await self._drain(run)
+                run.mark("root", FAILURE, message="취소됨")
+                return FAILURE
+            result = self._tick(root, "root", run)
+            if result != RUNNING:
+                # A finished root leaves nothing running; halt defensively, then wait for
+                # halted commands so task states are final before the mission is closed.
+                self._halt_under(run, "root", "트리 종료")
+                await self._drain(run)
+                return result
+            await self._sleep(self._poll)
+
+    async def _drain(self, run: TreeRun) -> None:
+        while run.actions:
+            path, handle = next(iter(run.actions.items()))
+            assert handle.future is not None
+            result, detail = await handle.future
+            run.actions.pop(path, None)
+            if handle.halted:
+                result, detail = FAILURE, {**detail, "message": handle.stop_message()}
+            run.memo[path] = (result, detail)
+            run.mark(path, result, **detail)
+        if run.background:
+            await asyncio.gather(*list(run.background), return_exceptions=True)
+
     def _stopping(self, run: TreeRun) -> bool:
         return run.mission.status in {
             MissionStatus.CANCEL_REQUESTED,
@@ -314,83 +397,256 @@ class MissionTreeRunner:
             MissionStatus.FAILED,
         }
 
-    async def _checkpoint(self, run: TreeRun) -> bool:
-        """Wait while paused; return False when the run must stop."""
+    async def _checkpoint(self, run: TreeRun, handle: ActionHandle | None = None) -> bool:
+        """Wait while paused; return False when the run or this Action must stop."""
         while run.mission.status is MissionStatus.PAUSED:
             await self._sleep(self._poll)
+        if handle is not None and handle.halted:
+            return False
         return not self._stopping(run)
 
-    async def _tick(self, node: dict[str, Any], path: str, run: TreeRun) -> str:
+    # ------------------------------------------------------------------ ticking
+    def _tick(self, node: dict[str, Any], path: str, run: TreeRun) -> str:
         kind = node.get("type")
-        if not await self._checkpoint(run):
-            run.mark(path, FAILURE, message="취소됨")
-            return FAILURE
-        run.mark(path, RUNNING)
         children = node.get("children") or []
         detail: dict[str, Any] = {}
         if kind == "Sequence":
             result = SUCCESS
             for index, child in enumerate(children):
-                if await self._tick(child, f"{path}.{index}", run) != SUCCESS:
-                    result = FAILURE
+                status = self._tick(child, f"{path}.{index}", run)
+                if status != SUCCESS:
+                    result = status
+                    self._halt_after(run, path, children, index, status)
                     break
         elif kind == "Fallback":
             result = FAILURE
             for index, child in enumerate(children):
-                if await self._tick(child, f"{path}.{index}", run) == SUCCESS:
-                    result = SUCCESS
+                status = self._tick(child, f"{path}.{index}", run)
+                if status != FAILURE:
+                    result = status
+                    self._halt_after(run, path, children, index, status)
                     break
         elif kind == "Parallel":
-            outcomes = await asyncio.gather(
-                *(self._tick(child, f"{path}.{index}", run) for index, child in enumerate(children))
-            )
-            succeeded = sum(1 for item in outcomes if item == SUCCESS)
-            needed = int(node.get("success_count") or len(children))
-            result = SUCCESS if succeeded >= needed else FAILURE
-            detail["message"] = f"{succeeded}/{len(children)} 성공 (필요 {needed})"
+            # Every child is ticked; independent chains are never cancelled by a sibling,
+            # so the Parallel decides only once no child is RUNNING (documented deviation
+            # from the book's threshold Parallel, which halts the rest early).
+            outcomes = [
+                self._tick(child, f"{path}.{index}", run) for index, child in enumerate(children)
+            ]
+            if RUNNING in outcomes:
+                result = RUNNING
+            else:
+                succeeded = sum(1 for item in outcomes if item == SUCCESS)
+                needed = int(node.get("success_count") or len(children))
+                result = SUCCESS if succeeded >= needed else FAILURE
+                detail["message"] = f"{succeeded}/{len(children)} 성공 (필요 {needed})"
         elif kind == "Action":
-            result, detail = await self._action(node, path, run)
+            result, detail = self._tick_action(node, path, run)
         elif kind == "Condition":
-            result, detail = self._condition(node)
+            result, detail = self._tick_condition(node, path, run)
         elif kind == "AlwaysSuccess":
             result = SUCCESS
         elif kind == "SleepBetweenCycles":
-            result, detail = await self._sleep_between_cycles(node, run)
+            result, detail = self._tick_sleep(node, path, run)
         else:
             result, detail = FAILURE, {"message": f"알 수 없는 노드 타입: {kind}"}
-        run.mark(path, result, **detail)
+        if result == RUNNING:
+            run.mark_running(path, **detail)
+        else:
+            run.mark(path, result, **detail)
         return result
 
-    async def _sleep_between_cycles(self, node: dict[str, Any], run: TreeRun):
+    def _halt_after(
+        self,
+        run: TreeRun,
+        path: str,
+        children: list[dict[str, Any]],
+        index: int,
+        status: str,
+    ) -> None:
+        """A Sequence/Fallback stopped at ``index``: halt anything running to its right."""
+        reason = f"{path}.{index}가 {status}를 반환"
+        for later in range(index + 1, len(children)):
+            self._halt_under(run, f"{path}.{later}", reason)
+
+    def _halt_under(self, run: TreeRun, prefix: str, reason: str) -> None:
+        for path, handle in list(run.actions.items()):
+            if path == prefix or path.startswith(prefix + "."):
+                self._halt(run, handle, reason)
+        for path in [
+            key for key in run.sleep_left if key == prefix or key.startswith(prefix + ".")
+        ]:
+            del run.sleep_left[path]
+
+    def _halt(self, run: TreeRun, handle: ActionHandle, reason: str) -> None:
+        """Stop a running Action: no new dispatch, and a cancel for a command in flight."""
+        if handle.halted or handle.done:
+            return
+        handle.halted = True
+        handle.halt_reason = reason
+        task = run.mission.tasks.get(handle.task_id)
+        self._event(
+            run,
+            "behavior_tree.action_halted",
+            {
+                "path": handle.path,
+                "task_id": handle.task_id,
+                "robot_id": handle.robot_id,
+                "in_flight": handle.in_flight,
+                "reason": reason,
+            },
+        )
+        if handle.in_flight and task is not None and handle.robot_id:
+            if task.status is TaskStatus.RUNNING:
+                task.transition_to(TaskStatus.CANCEL_REQUESTED)
+            job = asyncio.ensure_future(self._send_cancel(run, task, handle.robot_id, reason))
+            run.background.add(job)
+            job.add_done_callback(run.background.discard)
+        self._orchestrator.persist(run.mission)
+
+    async def _send_cancel(self, run: TreeRun, task: Task, robot_id: str, reason: str) -> None:
+        result = await self._orchestrator.dispatcher.cancel(task, robot_id, reason=reason)
+        self._event(
+            run,
+            "task.cancel_requested",
+            {
+                "task_id": task.task_id,
+                "robot_id": robot_id,
+                "reason": reason,
+                "accepted": result.success,
+                "message": result.message,
+                "error_code": str(
+                    result.result.get("error_code") or result.result.get("code") or ""
+                ),
+            },
+            aggregate=("task", task.task_id),
+        )
+
+    def _tick_action(self, node: dict[str, Any], path: str, run: TreeRun):
+        if path in run.memo:
+            return run.memo[path]
+        handle = run.actions.get(path)
+        if handle is None:
+            handle = ActionHandle(path=path, task_id=str(node.get("name") or ""))
+            handle.future = asyncio.ensure_future(self._action(node, path, run, handle))
+            run.actions[path] = handle
+            return RUNNING, {}
+        if handle.done:
+            assert handle.future is not None
+            run.actions.pop(path, None)
+            result, detail = handle.future.result()
+            if handle.halted:
+                result, detail = FAILURE, {**detail, "message": handle.stop_message()}
+            run.memo[path] = (result, detail)
+            return result, detail
+        if handle.halted:
+            return FAILURE, {"robot_id": handle.robot_id, "message": handle.stop_message()}
+        violation = self._runtime_violation(run, handle)
+        if violation:
+            self._halt(run, handle, violation)
+            return FAILURE, {"robot_id": handle.robot_id, "message": handle.stop_message()}
+        return RUNNING, {}
+
+    def _runtime_violation(self, run: TreeRun, handle: ActionHandle) -> str:
+        """Re-check a robot while its command runs (the implicit safety Sequence)."""
+        if not handle.in_flight or not handle.robot_id:
+            return ""
+        task = run.mission.tasks.get(handle.task_id)
+        try:
+            robot = self._registry.get(handle.robot_id)
+        except KeyError:
+            return ""
+        if task is None:
+            return ""
+        decision = self._orchestrator.scheduler.evaluate_running(robot, task)
+        return "" if decision.allowed else f"실행 중 안전 조건 위반({decision.reason})"
+
+    def _tick_sleep(self, node: dict[str, Any], path: str, run: TreeRun):
         if run.last_cycle:
             return SUCCESS, {"message": "마지막 사이클이라 대기하지 않음"}
-        remaining = float(node.get("interval_sec") or 0)
-        while remaining > 0:
-            if not await self._checkpoint(run):
-                return FAILURE, {"message": "취소됨"}
-            step = min(self._poll, remaining)
-            await self._sleep(step)
-            remaining -= step
-        return SUCCESS, {}
+        left = run.sleep_left.get(path)
+        left = float(node.get("interval_sec") or 0) if left is None else left - self._poll
+        if left <= 0:
+            run.sleep_left.pop(path, None)
+            return SUCCESS, {}
+        run.sleep_left[path] = left
+        return RUNNING, {"message": f"다음 사이클까지 {left:.0f}초"}
 
-    def _condition(self, node: dict[str, Any]):
-        if node.get("condition") != "CheckBatterySufficient":
-            return FAILURE, {"message": f"알 수 없는 조건: {node.get('condition')}"}
-        robot_id = str(node.get("robot_id") or "")
+    # --------------------------------------------------------------- conditions
+    def _check_condition(
+        self, spec: dict[str, Any], path: str | None, run: TreeRun
+    ) -> tuple[bool, dict[str, Any]]:
+        """Evaluate a condition spec against the latest robot state."""
+        kind = spec.get("condition")
+        params = spec.get("params") or {}
+        robot_id = str(spec.get("robot_id") or "")
+        if kind not in {"CheckBatterySufficient", "RobotOnline", "RobotAtPose"}:
+            return False, {"message": f"알 수 없는 조건: {kind}"}
         try:
             robot = self._registry.get(robot_id)
         except KeyError:
-            return FAILURE, {"robot_id": robot_id, "message": "등록되지 않은 로봇"}
-        minimum = float((node.get("params") or {}).get("min_pct", 20))
-        battery = robot.battery_percentage
-        ok = battery is not None and battery >= minimum
-        return (SUCCESS if ok else FAILURE), {
-            "robot_id": robot_id,
-            "message": f"battery={battery} (기준 {minimum:g}%)",
-        }
+            return False, {"robot_id": robot_id, "message": "등록되지 않은 로봇"}
+        detail: dict[str, Any] = {"robot_id": robot_id}
+        if kind == "CheckBatterySufficient":
+            minimum = float(params.get("min_pct", 20))
+            resume = float(params.get("resume_pct", minimum))
+            tripped = run.guard_tripped.get(path, False) if path else False
+            ok, tripped = battery_guard(
+                robot.battery_percentage, min_pct=minimum, resume_pct=resume, tripped=tripped
+            )
+            if path:
+                run.guard_tripped[path] = tripped
+            need = resume if run.guard_tripped.get(path or "", False) and not ok else minimum
+            detail["message"] = f"battery={robot.battery_percentage} (기준 {need:g}%)"
+            return ok, detail
+        online = robot.connection_state is RobotConnectionState.ONLINE
+        if kind == "RobotOnline":
+            detail["message"] = f"connection_state={robot.connection_state.value}"
+            return online, detail
+        # RobotAtPose: only a live robot's pose counts as evidence.
+        pose = robot.pose or {}
+        if not online or "x" not in pose or "y" not in pose:
+            detail["message"] = f"pose 확인 불가 (connection_state={robot.connection_state.value})"
+            return False, detail
+        wanted_map = str(params.get("map_id") or "")
+        if wanted_map and str(pose.get("map_id") or robot.map_id) != wanted_map:
+            detail["message"] = f"map 불일치 ({pose.get('map_id') or robot.map_id})"
+            return False, detail
+        distance = math.hypot(
+            float(pose["x"]) - float(params["x"]), float(pose["y"]) - float(params["y"])
+        )
+        radius = float(params.get("radius", 0.5))
+        detail["message"] = f"목표까지 {distance:.2f}m (허용 {radius:g}m)"
+        return distance <= radius, detail
 
+    def _tick_condition(self, node: dict[str, Any], path: str, run: TreeRun):
+        ok, detail = self._check_condition(node, path, run)
+        linked = str(node.get("satisfies") or "")
+        if not ok or not linked:
+            return (SUCCESS if ok else FAILURE), detail
+        # A PPA postcondition: the goal already holds, so the linked task is done.
+        if any(handle.task_id == linked and not handle.done for handle in run.actions.values()):
+            # Never cut a physical action short because its goal is nearly reached;
+            # its own result decides (and resolves UNKNOWN through the postcondition).
+            return FAILURE, {**detail, "message": f"{detail['message']} · 실행 중이라 판정 보류"}
+        task = run.mission.tasks.get(linked)
+        if task is not None and task.status is not TaskStatus.SUCCEEDED:
+            try:
+                task.mark_satisfied(f"사후조건 충족: {detail['message']}")
+            except InvalidTaskTransition as exc:
+                return FAILURE, {**detail, "message": str(exc)}
+            self._event(
+                run,
+                "task.satisfied_by_postcondition",
+                {"task_id": linked, "condition": node.get("condition"), **detail},
+                aggregate=("task", linked),
+            )
+            self._orchestrator.persist(run.mission)
+        return SUCCESS, {**detail, "message": f"{detail['message']} · 사후조건 충족, 실행 생략"}
+
+    # ------------------------------------------------------------------ actions
     async def _await_approval(
-        self, task: Task, robot_id: str, path: str, run: TreeRun
+        self, task: Task, robot_id: str, path: str, run: TreeRun, handle: ActionHandle
     ) -> tuple[str | None, str]:
         """Request a human approval for a dangerous skill and wait for the decision.
 
@@ -417,9 +673,9 @@ class MissionTreeRunner:
         )
         self._orchestrator.persist(run.mission)
         while True:
-            if not await self._checkpoint(run):
+            if not await self._checkpoint(run, handle):
                 self._approvals.withdraw(approval.approval_id, "maestro:cancelled")
-                return None, "취소됨"
+                return None, handle.stop_message()
             status = self._approvals.current(approval.approval_id).status.value
             if status == "APPROVED":
                 return approval.approval_id, ""
@@ -434,7 +690,9 @@ class MissionTreeRunner:
             )
             await self._sleep(self._poll)
 
-    async def _action(self, node: dict[str, Any], path: str, run: TreeRun):
+    async def _action(
+        self, node: dict[str, Any], path: str, run: TreeRun, handle: ActionHandle
+    ) -> tuple[str, dict[str, Any]]:
         mission = run.mission
         task = mission.tasks.get(str(node.get("name") or ""))
         if task is None:
@@ -448,14 +706,24 @@ class MissionTreeRunner:
                 },
             )
         else:
-            result, detail = await self._run_task(task, str(node.get("robot_id") or ""), path, run)
-        if result == SUCCESS:
-            followups = await self._run_followups(task, path, run)
+            postcondition = node.get("postcondition")
+            result, detail = await self._run_task(
+                task,
+                str(node.get("robot_id") or ""),
+                path,
+                run,
+                handle,
+                postcondition if isinstance(postcondition, dict) else None,
+            )
+        if result == SUCCESS and not handle.halted:
+            followups = await self._run_followups(task, path, run, handle)
             if followups:
                 detail["followups"] = followups
         return result, detail
 
-    async def _run_followups(self, source: Task, path: str, run: TreeRun) -> list[dict[str, Any]]:
+    async def _run_followups(
+        self, source: Task, path: str, run: TreeRun, handle: ActionHandle
+    ) -> list[dict[str, Any]]:
         """Run the peer work a robot reported instead of calling the peer itself.
 
         Robo-Claw robots under Maestro return ``peer_requests`` (see robo-claw
@@ -481,7 +749,9 @@ class MissionTreeRunner:
                 )
             else:
                 run.mark(child, RUNNING, task_id=task.task_id)
-                result, detail = await self._run_task(task, "", child, run)
+                handle.task_id = task.task_id  # a halt now targets the follow-up
+                result, detail = await self._run_task(task, "", child, run, handle, None)
+                handle.task_id = source.task_id
             run.mark(child, result, task_id=task.task_id, **detail)
             summary.append({"task_id": task.task_id, "status": result, **detail})
         return summary
@@ -530,12 +800,20 @@ class MissionTreeRunner:
             self._orchestrator.persist(mission)
         return created
 
-    async def _run_task(self, task: Task, planned: str, path: str, run: TreeRun):
+    async def _run_task(
+        self,
+        task: Task,
+        planned: str,
+        path: str,
+        run: TreeRun,
+        handle: ActionHandle,
+        postcondition: dict[str, Any] | None,
+    ):
         mission = run.mission
         approved_for: dict[str, str] = {}  # robot_id -> approval_id, reused by retries
         while True:
-            if not await self._checkpoint(run):
-                return FAILURE, {"message": "취소됨"}
+            if not await self._checkpoint(run, handle):
+                return FAILURE, {"message": handle.stop_message()}
             if task.status in {TaskStatus.CREATED, TaskStatus.BLOCKED}:
                 task.transition_to(TaskStatus.READY)
             elif _retryable(task):
@@ -553,7 +831,7 @@ class MissionTreeRunner:
             if approval_id is None and dispatcher.requires_approval(
                 task, self._registry.get(robot_id)
             ):
-                approval_id, reason = await self._await_approval(task, robot_id, path, run)
+                approval_id, reason = await self._await_approval(task, robot_id, path, run, handle)
                 if approval_id is None:
                     return FAILURE, {"robot_id": robot_id, "message": reason}
                 approved_for[robot_id] = approval_id
@@ -565,15 +843,21 @@ class MissionTreeRunner:
                         "message": note or "승인 후 로봇 상태 변경",
                     }
             async with self._robot_locks[robot_id]:
-                if not await self._checkpoint(run):
-                    return FAILURE, {"message": "취소됨"}
+                if not await self._checkpoint(run, handle):
+                    return FAILURE, {"message": handle.stop_message()}
                 if mission.status is MissionStatus.READY:
                     mission.transition_to(MissionStatus.RUNNING)
                 self._orchestrator.persist(mission)
                 mode = "skill" if dispatcher.uses_skill(task) else "instruction"
-                result = await dispatcher.dispatch(
-                    task, robot_id, approved=approved_for.get(robot_id) is not None
-                )
+                handle.robot_id = robot_id
+                handle.in_flight = True
+                run.mark(path, RUNNING, robot_id=robot_id, message=note or "로봇에서 실행 중")
+                try:
+                    result = await dispatcher.dispatch(
+                        task, robot_id, approved=approved_for.get(robot_id) is not None
+                    )
+                finally:
+                    handle.in_flight = False
             if approved_for.get(robot_id) is not None and self._approvals is not None:
                 self._approvals.complete(
                     approved_for.pop(robot_id),
@@ -593,15 +877,45 @@ class MissionTreeRunner:
                 },
                 aggregate=("task", task.task_id),
             )
+            if task.status is TaskStatus.UNKNOWN and postcondition is not None:
+                resolved = self._resolve_unknown(task, postcondition, run)
+                if resolved is not None:
+                    self._orchestrator.persist(mission)
+                    return SUCCESS, {"robot_id": robot_id, "message": resolved}
             self._orchestrator.persist(mission)
             if task.status is TaskStatus.SUCCEEDED:
                 return SUCCESS, {"robot_id": robot_id, "message": note or "성공"}
+            if handle.halted:
+                return FAILURE, {"robot_id": robot_id, "message": handle.stop_message()}
             if _retryable(task) and not self._stopping(run):
                 continue
             return FAILURE, {
                 "robot_id": robot_id,
                 "message": f"{task.status.value}: {task.error_message}".rstrip(": "),
             }
+
+    def _resolve_unknown(
+        self, task: Task, postcondition: dict[str, Any], run: TreeRun
+    ) -> str | None:
+        """An ambiguous result whose postcondition is observed true is a success."""
+        ok, detail = self._check_condition(postcondition, None, run)
+        if not ok:
+            self._event(
+                run,
+                "task.unknown_unresolved",
+                {"task_id": task.task_id, **detail},
+                aggregate=("task", task.task_id),
+            )
+            return None
+        message = f"UNKNOWN 해소: 사후조건 충족 ({detail['message']})"
+        task.mark_satisfied(message)
+        self._event(
+            run,
+            "task.unknown_resolved",
+            {"task_id": task.task_id, "condition": postcondition.get("condition"), **detail},
+            aggregate=("task", task.task_id),
+        )
+        return message
 
     def _choose_robot(self, task: Task, planned: str) -> tuple[str | None, str]:
         """Use the planned robot when it passes the safety policy, else a safe substitute."""
