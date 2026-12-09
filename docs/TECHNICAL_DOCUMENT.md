@@ -2,15 +2,15 @@
 
 | 항목 | 내용 |
 | --- | --- |
-| 문서 버전 | 0.2 |
+| 문서 버전 | 0.3 |
 | 문서 상태 | 기술 검토용 초안 |
 | 작성자 | 구세완 & GPT-6.1-sol |
-| 작성일 | 2026-11-09 (KST) |
+| 작성일 | 2026-12-09 (KST) |
 | 대상 소프트웨어 | Robo-Claw Maestro |
 | 대상 소프트웨어 버전 | Backend 패키지·Web Console·FastAPI 선언 버전 `0.1.0` |
-| 기준 커밋 | `b8d9b754ca0b15a589cf65da8bf642383158819e` (`b8d9b75`) |
-| 기준 커밋 일자 | 2026-11-07 |
-| 기준 커밋 제목 | `feat(web): 로봇 capability를 분류별 접기/펼치기 트리로 표시` |
+| 기준 커밋 | `581b046` |
+| 기준 커밋 일자 | 2026-12-09 |
+| 기준 커밋 제목 | `Modify plan.md, readme.md (including BT Stage 1)` |
 
 > 이 문서는 기준 커밋의 소스 코드와 저장소 문서를 조사하여 작성했다. `0.1.0`은 파일에 선언된 버전이며, 정식 릴리스나 실기기 인수 완료를 의미하지 않는다. 코드 구현, 기존 검증 기록, 향후 목표를 구분한다. 실제 로봇의 동작·안전성은 해당 Robo-Claw 버전과 현장 환경에서 별도로 검증해야 한다.
 
@@ -314,21 +314,21 @@ FleetScheduler는 먼저 안전 조건을 통과한 후보를 만들고, queue d
 
 ### 5.7 Behavior Tree 구성과 실행
 
-Plan에서 BT로의 변환은 결정적이며 별도의 LLM 호출을 하지 않는다. 의존 체인은 Sequence, 같은 stage의 작업은 Parallel, 독립 체인은 별도의 병렬 가지로 구성한다.
+Maestro는 la-BT(Latency-Latency-Aware BT) 구조를 사용하며, la-BT의 실행은 Maestro 내부의 비동기 runner가 담당한다.
 
-| 노드 | 의미 |
-| --- | --- |
-| `Sequence` | 자식을 순서대로 실행, 실패 시 해당 흐름 종료 |
-| `Fallback` | 첫 성공으로 종료, 모든 자식 실패 시 실패 |
-| `Parallel` | 자식 병렬 실행, `success_count` 기준 평가 |
-| `Action` | 로봇의 Skill 또는 연결된 Mission Task 실행 |
-| `Condition` | 현재 `CheckBatterySufficient` 지원 |
-| `AlwaysSuccess` | 항상 성공하는 제어 노드 |
-| `SleepBetweenCycles` | 반복 사이클 사이 대기 |
+**1. 반응형 실행 엔진 (Reactive Execution)**
+트리는 `poll_sec` (기본 1초)마다 루트부터 재평가(tick)된다.
+- **Action**: 호출 시 백그라운드에서 작업을 시작하고 `RUNNING`을 반환한다. 결과가 나올 때까지 tick마다 `RUNNING`을 유지하며, 결과가 나오면 `SUCCESS` 또는 `FAILURE`를 반환한다.
+- **Halt (중단)**: `Sequence`나 `Fallback`의 전행 노드가 결정적 결과를 내면, 그 오른쪽의 실행 중인 Action은 즉시 halt된다. 이때 로봇에 `CancelTaskCommand`가 전송된다.
+- **결과 유지**: 한 사이클 내에서에서 이미 완료된 Action의 결과는 memoize되어 중복 실행을 방지한다.
 
-구성용 트리는 `knowledge/behavior_trees/<name>.json`에 저장한다. Mission 트리는 Mission constraints에 저장된다. **Maestro가 전체 트리를 실행하고 개별 Action 명령만 로봇에 보낸다.** 외부 BT 문서 전체를 Robo-Claw에 전달하는 구조가 아니다.
+**2. PPA (Postcondition-Precondition-Action) 패턴**
+Task에 사후조건(`postcondition`)이 설정된 경우, `Fallback[Condition(satisfies), Action]` 구조로 변환된다.
+- **실행 생략**: Action 실행 전 사후조건을 먼저 확인하여, 이미 참이면 물리 동작 없이 즉시 `SUCCEEDED`로 처리한다.
+- **UNKNOWN 해소**: 원격 실행 결과가 `UNKNOWN`인 경우 사후조건을 확인하여 참이면 성공으로 해소한다.
 
-Console의 Plan 변환 트리는 배터리 Condition을 포함할 수 있다. Mission 트리는 한 로봇의 배터리 때문에 전체 흐름을 막지 않도록 Action별 실행 직전 safety policy를 검사한다. 같은 BT runner 내에서 로봇별 lock으로 Action을 직렬화하지만 이것은 Fleet 전체의 분산 실행 잠금이 아니다.
+**3. 구성과 저장**
+구성용 트리는 `knowledge/behavior_trees/<name>.json`에 저장하며, Mission 트리는 `constraints.behavior_tree`에 저장된다. Console의 Plan 변환 기능을 통해 DAG 계획을 BT로 자동 변환할 수 있다.
 
 ![Mission Behavior Tree 구성 예](diagrams/06-behavior-tree.svg)
 
@@ -356,9 +356,10 @@ SchedulingSafetyPolicy의 주요 조건은 다음과 같다.
 | Capability | Task가 요구하는 모든 Capability 필요 |
 | 지도 | 요청에 `map_id`·`map_version`이 있으면 일치 필요 |
 | 좌표계 | 요청 `frame_id`가 있으면 일치 필요 |
-| 배터리 | 이동성·위험 작업은 기본 20% 이상, 미확인 배터리는 거부 |
+| 배터리 | 이동성·위험 작업은 기본 20% 이상, 미확인 배터리는 거부. 실행 중에는 중단 기준(기본 15%) 미만 시 halt. |
 | 요구 센서 | Capability requirements와 health issues의 충돌 시 거부 |
 | 위치 | `x`, `y` 좌표 작업은 pose와 최근 관측 필요. 기본 최대 age 5초 |
+| 배터리 히스테리시스 | 시작 기준(20%)과 중단 기준(15%)을 두어 chattering 방지 |
 
 이동성 판단에는 이동 스킬 이름, motion 힌트, Capability 위험 수준 등이 사용된다. 이 정책은 충돌 회피·경로 안전성·하드웨어 인터록의 대체가 아니다.
 
@@ -816,7 +817,8 @@ Migration 검증은 운영·개발 DB를 변경하지 않고 `/tmp`의 별도 �
 | 위험 Skill·동료 작업 승인 | 구현됨 | 동료 handoff는 Robo-Claw 호환 버전 필요 |
 | Console | 초기 관제 기능 구현 | 지도·카메라·상세 화면 확장 필요 |
 | 로그·Prometheus·LangSmith | 구현됨 | OpenTelemetry·부하 검증·자동 복원 검증 추가 필요 |
-| 원격 pause·resume·cancel | 미완성 | 로컬 실행 제어와 물리 제어를 구별해야 함 |
+| 원격 pause·resume·cancel | 구현됨 (실기기 검증 대기) | 로컬 실행 제어와 물리 제어를 구별해야 함 |
+| BT 1단계 반응형 실행 | 구현됨 (실기기 검증 대기) | 실기기 halt·cancel 및 상태 영속화 검증 필요 |
 | 실제 Robot 2대 최종 인수 | 이번 조사에서 완료 확인 못 함 | 현장 결과 필요 |
 
 ### 12.2 현재 제약사항
