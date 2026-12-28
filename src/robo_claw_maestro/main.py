@@ -67,6 +67,21 @@ def build_app():
     ros_gateway = MultiRobotGateway.from_endpoints(endpoints) if endpoints else MultiRobotGateway()
     fleet_hub = FleetControlHub() if settings.fleet_control_enabled else None
     gateway = FleetPreferredGateway(fleet_hub, ros_gateway) if fleet_hub else ros_gateway
+    if settings.fault_plan_path:
+        # Experiments only (Phase B): inject communication faults between Maestro and robots.
+        from robo_claw_maestro.experiment.fault_injection import (
+            FaultInjectingRobotGateway,
+            FaultPlan,
+        )
+
+        plan = FaultPlan.load(settings.fault_plan_path)
+        gateway = FaultInjectingRobotGateway(gateway, plan)
+        logging.getLogger(__name__).warning(
+            "FAULT INJECTION ENABLED: plan=%s rules=%d log=%s (do not use in operation)",
+            settings.fault_plan_path,
+            len(plan.rules),
+            plan.log_path,
+        )
     robot_repository = SqlModelRobotRepository(store)
     event_repository = SqlModelEventRepository(store)
     registry = RobotRegistry(

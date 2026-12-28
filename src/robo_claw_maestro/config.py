@@ -46,6 +46,8 @@ class Settings:
     plan_max_tasks: int = 100
     dispatch_mode: str = "skill"
     battery_exempt_robot_ids: frozenset[str] = frozenset()
+    # Experiments only: path to a fault-injection plan (JSON). Empty disables injection.
+    fault_plan_path: str = ""
     robots: tuple[dict[str, Any], ...] = ()
 
     @classmethod
@@ -159,5 +161,6 @@ class Settings:
                 for item in os.getenv("MAESTRO_BATTERY_EXEMPT_ROBOTS", "").split(",")
                 if item.strip()
             ),
+            fault_plan_path=os.getenv("MAESTRO_FAULT_PLAN_PATH", "").strip(),
             robots=tuple(robots),
         )

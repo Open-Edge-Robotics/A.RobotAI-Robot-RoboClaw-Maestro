@@ -38,6 +38,10 @@ def test_task_transitions_create_structured_events():
         "mission_id": "mission-1",
         "from": "READY",
         "to": "ASSIGNED",
+        "robot_id": "robot-a",
+        "skill_name": "",
+        "attempt": 0,
+        "error_code": "",
     }
 
 

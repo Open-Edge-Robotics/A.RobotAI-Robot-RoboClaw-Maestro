@@ -64,3 +64,10 @@ def test_settings_plan_max_tasks_is_configurable_and_bounded(monkeypatch):
     monkeypatch.setenv("MAESTRO_PLAN_MAX_TASKS", "0")
     with pytest.raises(ValueError, match="MAESTRO_PLAN_MAX_TASKS"):
         Settings.from_env()
+
+
+def test_fault_injection_is_disabled_unless_plan_path_is_set(monkeypatch):
+    monkeypatch.delenv("MAESTRO_FAULT_PLAN_PATH", raising=False)
+    assert Settings.from_env().fault_plan_path == ""
+    monkeypatch.setenv("MAESTRO_FAULT_PLAN_PATH", " experiments/plan.json ")
+    assert Settings.from_env().fault_plan_path == "experiments/plan.json"

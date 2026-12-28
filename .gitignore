@@ -18,3 +18,5 @@ node_modules/
 *.db-wal                                                                                                                                                                             
 *.db-shm 
 graphify-out
+# Experiment data (fault logs, attempts, labels, results)
+experiments/

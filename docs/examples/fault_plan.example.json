@@ -1,0 +1,27 @@
+{
+  "seed": 20261228,
+  "log_path": "experiments/fault_log.jsonl",
+  "rules": [
+    {
+      "robot_ids": ["former0047"],
+      "skills": ["navigate_to"],
+      "kinds": ["stream_break", "delayed_result", "process_restart", "coupled_stop"],
+      "probability": 1.0,
+      "median_duration_sec": 60,
+      "window_factor": 1.5,
+      "outage_sec": 15,
+      "commands": {
+        "process_restart": ["ssh", "robot@{robot_id}.local", "sudo", "systemctl", "restart", "roboclaw-agent"],
+        "coupled_stop": ["ssh", "robot@{robot_id}.local", "sudo", "systemctl", "stop", "roboclaw-agent"]
+      },
+      "command_timeout_sec": 60
+    },
+    {
+      "skills": ["describe_surroundings"],
+      "kinds": ["stream_break", "delayed_result"],
+      "probability": 0.5,
+      "median_duration_sec": 20,
+      "outage_sec": 10
+    }
+  ]
+}

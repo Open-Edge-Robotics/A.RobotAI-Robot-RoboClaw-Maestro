@@ -172,6 +172,12 @@ class Task:
                     "mission_id": self.mission_id,
                     "from": previous.value,
                     "to": new_status.value,
+                    # Attempt identity, so execution durations and outcomes can be
+                    # extracted per robot and skill (experiment/attempts.py).
+                    "robot_id": self.assigned_robot_id or "",
+                    "skill_name": self.skill_name,
+                    "attempt": self.attempt_count,
+                    "error_code": self.error_code,
                 },
                 correlation_id=self.mission_id,
             )
