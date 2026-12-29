@@ -104,13 +104,15 @@ RoboClaw 검토에서 "필요"로 분류한 7개 항목을 두 저장소에 반�
 
 | # | 필요 항목 | RoboClaw | Maestro |
 |---|---|---|---|
-| 1 | 진행 보고와 시각 | `ACCEPTED`·`RUNNING` TaskUpdate, accepted/started/finished_at_ms (journal 컬럼 추가) | `command_progress()`에 기록 |
+| 1 | 진행 보고와 시각 | `ACCEPTED`·`QUEUED`·`RUNNING` TaskUpdate, accepted/started/finished_at_ms (journal 컬럼 추가). `started_at_ms`는 agent 큐에서 실제로 시작한 시각(AgentStatus.request_id). `ExecuteTask`는 feedback progress(0–100)를 `RUNNING`으로 전달 | `command_progress()`에 기록 |
 | 2 | 실행 기록 조회 | `QueryCommand` 응답, 실행 중인 명령을 다시 보내면 `RUNNING`으로 답함 | `query_command()` (τ_chk timeout) |
 | 3 | 식별자 | TaskUpdate에 idempotency_key, attempt_id, mission_id | 늦게 온 결과를 `late_results()`에 보관 |
 | 4 | timeout 구분 | `SKILL_TIMEOUT`, `DEADLINE_EXPIRED`, `DEADLINE_EXCEEDED` | 기존 경로로 `result["error_code"]`에 전달 |
-| 5 | 큐 대기 시간 | agent 큐 대기 시간을 skill timeout에서 뺌. 1초 미만은 `DEADLINE_TOO_SHORT`로 거부 | — |
+| 5 | 큐 대기 시간 | agent 큐 대기 시간을 skill과 자연어 task timeout에서 뺌. 1초 미만은 `DEADLINE_TOO_SHORT`로 거부 | — |
 | 6 | 텔레메트리 | current_task_id, current_skill, queue_depth, operational_state, pose 측정 시각 | 기존 필드 그대로 사용 |
 | 7 | 시계 동기화 | server_time_ms로 offset을 보정하고, 2초를 넘으면 경고 | `server_time_ms`, `timeout_ms` 전송 |
+
+RoboClaw의 ROS msg(`ExecuteSkill.srv`, `ExecuteTask.action`, `AgentStatus.msg`)에 필드를 추가했으므로 로봇 workspace를 다시 빌드해야 합니다. 다시 빌드하지 않은 로봇은 `QUEUED` 없이 넘긴 시점에 `RUNNING`을 보냅니다.
 
 **아직 연결하지 않은 것:** `query_command()`와 `late_results()`는 API만 있습니다. BT runner와 reconciliation이 이를 써서 UNKNOWN을 해소하는 것은 Phase C에서 합니다.
 

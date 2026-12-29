@@ -36,23 +36,26 @@ ACK는 명령 수락만 의미합니다. 완료 여부는 별도 `TaskUpdate`로
 모든 필드는 추가만 했으므로 이전 버전과 호환됩니다. 새 필드가 0이거나 비어 있으면 "보고하지 않음"을 뜻합니다.
 
 - **`TaskUpdate.status`**
-  - `ACCEPTED`, `RUNNING`: 진행 보고. Maestro는 결과로 처리하지 않고 `FleetControlHub.command_progress`에 기록만 합니다.
+  - `ACCEPTED`, `QUEUED`, `RUNNING`: 진행 보고. Maestro는 결과로 처리하지 않고 `FleetControlHub.command_progress`에 기록만 합니다(명령별 마지막 보고).
+    - `QUEUED`: agent에 넘겼지만 agent 큐에서 기다리는 중. `started_at_ms`는 0입니다.
+    - `RUNNING`: agent가 실제로 시작함. 자연어 `ExecuteTask`는 진행 중 `progress`(0–100)가 바뀔 때마다 `RUNNING`을 다시 보내고 `message`에 현재 단계를 넣습니다. `ExecuteSkill`은 진행 값 없이 0입니다.
+    - 이전 로봇(시작 신호를 보내지 못하는 버전)은 `QUEUED` 없이 넘긴 시점에 `RUNNING`을 보냅니다.
   - `SUCCEEDED`, `FAILED`: 최종 결과.
   - `NOT_FOUND`: 조회한 명령을 로봇이 모를 때.
 - **`TaskUpdate` 식별자와 시각**
   - 식별자: `idempotency_key`, `attempt_id`, `mission_id`. 늦게 온 결과나 다시 보낸 결과를 task에 연결하는 데 씁니다.
-  - 시각: `accepted_at_ms`(수신), `started_at_ms`(agent에 넘긴 시각), `finished_at_ms`, `sent_at_ms`.
+  - 시각: `accepted_at_ms`(수신), `started_at_ms`(agent가 큐에서 꺼내 실제로 시작한 시각, 이전 로봇은 agent에 넘긴 시각), `finished_at_ms`, `sent_at_ms`.
   - 대기 중인 요청이 없는 최종 결과(transport 오류 뒤 도착)는 `FleetControlHub.late_results`에 idempotency key별로 보관합니다.
 - **`QueryCommand{idempotency_key|command_id}`**
-  - 로봇이 journal의 상태(`RUNNING`/`SUCCEEDED`/`FAILED`/`NOT_FOUND`)를 `TaskUpdate`로 답합니다. 답의 `in_reply_to`는 query의 `command_id`입니다.
+  - 로봇이 journal의 상태(`RUNNING`/`SUCCEEDED`/`FAILED`/`NOT_FOUND`)를 `TaskUpdate`로 답합니다. `RUNNING`이어도 `started_at_ms`가 0이면 아직 큐에서 기다리는 중이고, `progress`는 마지막 보고 값입니다. 답의 `in_reply_to`는 query의 `command_id`입니다.
   - Maestro API는 `FleetControlHub.query_command(robot_id, idempotency_key=..., timeout_sec=τ_chk)`입니다. timeout 안에 답이 없으면 `RobotGatewayError`(check가 정보를 주지 못함)를 냅니다.
-- **실행 중인 명령을 다시 보낼 때:** 응답 없이 끝나지 않고 `RUNNING` 진행 보고를 돌려줍니다.
+- **실행 중인 명령을 다시 보낼 때:** 응답 없이 끝나지 않고 진행 보고를 돌려줍니다(시작 전이면 `QUEUED`, 시작 후면 `RUNNING`).
 - **시계**
   - `RegistrationResult.server_time_ms`는 Maestro 시계입니다. 로봇은 시계 차이(offset)를 추정해 `deadline_ms` 비교와 자신이 보내는 모든 시각을 Maestro 시계로 보정합니다. 차이가 2초를 넘으면 경고를 남기며, NTP/chrony 동기화가 필요합니다.
   - `ExecuteTask/SkillCommand.timeout_ms`는 보낸 시점 기준의 상대 예산입니다. 로봇은 `deadline_ms`와 `timeout_ms` 중 더 짧은 쪽을 씁니다.
 - **실행 예산과 error_code** (로봇)
   - 남은 시간이 1초 미만이면 실행하지 않고 `DEADLINE_TOO_SHORT`, 이미 지났으면 `DEADLINE_EXPIRED`로 거부합니다.
-  - agent 큐에서 기다리다 deadline이 지나면 `DEADLINE_EXPIRED`입니다.
+  - agent 큐에서 기다린 시간은 skill과 자연어 task 모두 실행 예산에서 뺍니다. 기다리다 deadline이 지나면 실행하지 않고 `DEADLINE_EXPIRED`입니다.
   - skill timeout은 `SKILL_TIMEOUT`입니다(`cancel_confirmed` 포함).
   - deadline이 지난 뒤의 그 밖의 실패는 `DEADLINE_EXCEEDED`입니다.
 - **`Telemetry`**
