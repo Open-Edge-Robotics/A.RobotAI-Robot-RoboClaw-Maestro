@@ -36,6 +36,7 @@ from robo_claw_maestro.domain.robot import RobotConnectionState
 from robo_claw_maestro.domain.task import InvalidTaskTransition, Task, TaskStatus
 
 from .approval_service import ApprovalService
+from .deadline import DeadlineMonitor, DeadlineNotice
 from .mission_orchestrator import MissionOrchestrator
 from .robot_registry import RobotRegistry
 from .task_dispatcher import skill_arguments
@@ -118,6 +119,8 @@ class TreeRun:
     sleep_left: dict[str, float] = field(default_factory=dict)
     guard_tripped: dict[str, bool] = field(default_factory=dict)
     background: set[asyncio.Future[Any]] = field(default_factory=set)
+    # Decision times for a mission with a deadline (empty otherwise); see deadline.py.
+    deadline: dict[str, Any] = field(default_factory=dict)
 
     @property
     def active(self) -> bool:
@@ -152,6 +155,7 @@ class TreeRun:
             "started_at": self.started_at.isoformat(),
             "finished_at": self.finished_at.isoformat() if self.finished_at else None,
             "nodes": self.nodes,
+            "deadline": self.deadline,
         }
 
 
@@ -206,8 +210,10 @@ class MissionTreeRunner:
         poll_sec: float = 1.0,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         approval_service: ApprovalService | None = None,
+        deadline_monitor: DeadlineMonitor | None = None,
     ) -> None:
         self._approvals = approval_service
+        self._deadlines = deadline_monitor
         self._orchestrator = orchestrator
         self._registry = registry
         self._poll = poll_sec
@@ -369,6 +375,7 @@ class MissionTreeRunner:
                 run.mark("root", FAILURE, message="취소됨")
                 return FAILURE
             result = self._tick(root, "root", run)
+            self._review_deadline(run)
             if result != RUNNING:
                 # A finished root leaves nothing running; halt defensively, then wait for
                 # halted commands so task states are final before the mission is closed.
@@ -980,7 +987,30 @@ class MissionTreeRunner:
                 "CANCELLED": "취소됨",
             }[run.status]
         self._event(run, "behavior_tree.finished", {"status": run.status, "cycle": run.cycle})
+        if self._deadlines is not None:
+            notice = self._deadlines.finished(mission)
+            if notice is not None:
+                self._publish_deadline(run, notice)
         self._orchestrator.persist(mission)
+
+    # ---------------------------------------------------------------- deadlines
+    def _review_deadline(self, run: TreeRun) -> None:
+        """Report decision times of a mission with a deadline; never changes execution."""
+        if self._deadlines is None:
+            return
+        notices, snapshot = self._deadlines.review(
+            run.mission, self._registry.list(), review_interval_sec=self._poll
+        )
+        run.deadline = snapshot
+        for notice in notices:
+            self._publish_deadline(run, notice)
+
+    def _publish_deadline(self, run: TreeRun, notice: DeadlineNotice) -> None:
+        aggregate = ("task", notice.task_id) if notice.task_id else None
+        payload = {**notice.payload}
+        if notice.task_id:
+            payload["task_id"] = notice.task_id
+        self._event(run, notice.kind, payload, aggregate=aggregate)
 
     def _event(
         self,

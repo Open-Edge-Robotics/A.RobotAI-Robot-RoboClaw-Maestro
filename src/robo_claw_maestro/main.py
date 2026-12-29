@@ -33,6 +33,14 @@ from robo_claw_maestro.agent.maestro_agent import MaestroAgent
 from robo_claw_maestro.agent.planner import MissionPlanParser
 from robo_claw_maestro.api.app import create_app
 from robo_claw_maestro.application.approval_service import ApprovalService
+from robo_claw_maestro.application.deadline import (
+    ChainedDurations,
+    DeadlineMonitor,
+    DurationEstimator,
+    FixedDurations,
+    ModelDurations,
+    TimingSettings,
+)
 from robo_claw_maestro.application.mission_orchestrator import MissionOrchestrator
 from robo_claw_maestro.application.reconciliation import ReconciliationService
 from robo_claw_maestro.application.robot_monitor import RobotMonitor
@@ -209,6 +217,26 @@ def build_app():
         approval_service=approval_service,
         knowledge=knowledge,
         behavior_trees=BehaviorTreeStore(Path(settings.knowledge_dir) / "behavior_trees"),
+        deadline_monitor=build_deadline_monitor(settings),
+    )
+
+
+def build_deadline_monitor(settings: Settings) -> DeadlineMonitor:
+    """Decision times for missions with a deadline (advisory events only)."""
+    estimators: list[DurationEstimator] = []
+    if settings.outcome_model_path:
+        estimators.append(ModelDurations.load(settings.outcome_model_path))
+    estimators.append(FixedDurations.from_json(settings.skill_durations_json))
+    return DeadlineMonitor(
+        ChainedDurations(estimators),
+        TimingSettings(
+            dispatch_latency_sec=settings.deadline_dispatch_latency_sec,
+            observe_sec=settings.deadline_observe_sec,
+            margin_sec=settings.deadline_margin_sec,
+            check_timeout_sec=settings.deadline_check_timeout_sec,
+            duration_quantile=settings.deadline_duration_quantile,
+            confirm_delta=settings.deadline_confirm_delta,
+        ),
     )
 
 

@@ -7,6 +7,7 @@ from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict
+from datetime import datetime
 from typing import Any
 from uuid import uuid4
 
@@ -33,6 +34,11 @@ from robo_claw_maestro.application.bt_runner import (
     MissionTreeRunner,
     TreeRunConflict,
     mission_tree,
+)
+from robo_claw_maestro.application.deadline import (
+    DeadlineMonitor,
+    mission_deadline,
+    set_mission_deadline,
 )
 from robo_claw_maestro.application.mission_orchestrator import MissionOrchestrator
 from robo_claw_maestro.application.robot_monitor import RobotMonitor
@@ -140,6 +146,7 @@ def create_app(
     knowledge: KnowledgeBase | None = None,
     behavior_trees: BehaviorTreeStore | None = None,
     tree_runner: MissionTreeRunner | None = None,
+    deadline_monitor: DeadlineMonitor | None = None,
 ):
     """Create the HTTP app.
 
@@ -217,6 +224,13 @@ def create_app(
         priority: int = 0
         created_by: str = "api"
         tasks: list[TaskInput] = Field(default_factory=list)
+        # Mission deadline t_D: absolute, or "within N seconds" from acceptance.
+        deadline_at: datetime | None = None
+        deadline_sec: float | None = Field(default=None, gt=0)
+
+    class DeadlineInput(BaseModel):
+        deadline_at: datetime | None = None
+        deadline_sec: float | None = Field(default=None, gt=0)
 
     async def retention_loop() -> None:
         while True:
@@ -253,7 +267,10 @@ def create_app(
 
     metrics = metrics or MaestroMetrics()
     tree_runner = tree_runner or MissionTreeRunner(
-        orchestrator, registry, approval_service=approval_service
+        orchestrator,
+        registry,
+        approval_service=approval_service,
+        deadline_monitor=deadline_monitor,
     )
 
     def mission_view(mission: Mission) -> dict[str, Any]:
@@ -659,6 +676,9 @@ def create_app(
                 )
                 for item in payload.tasks
             )
+            set_mission_deadline(
+                mission, deadline_at=payload.deadline_at, within_sec=payload.deadline_sec
+            )
             return _mission_json(orchestrator.create(mission))
         except (ValueError, KeyError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -772,6 +792,26 @@ def create_app(
             raise HTTPException(status_code=504, detail="LLM provider timeout") from exc
         except LlmProviderError as exc:
             raise HTTPException(status_code=502, detail=f"LLM provider error: {exc}") from exc
+
+    @app.post("/api/v1/missions/{mission_id}/deadline")
+    async def mission_deadline_update(mission_id: str, payload: DeadlineInput) -> dict[str, Any]:
+        """Set t_D (deadline_at, or deadline_sec from now); an empty body clears it."""
+        try:
+            current = tree_runner.mission(mission_id)
+            set_mission_deadline(
+                current, deadline_at=payload.deadline_at, within_sec=payload.deadline_sec
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        orchestrator.persist(current)
+        deadline = mission_deadline(current)
+        return {
+            "mission_id": mission_id,
+            "deadline_at": deadline.isoformat() if deadline else None,
+            "run_deadline": (tree_runner.snapshot(mission_id) or {}).get("deadline", {}),
+        }
 
     @app.post("/api/v1/missions/{mission_id}/cancel")
     async def cancel_mission(mission_id: str) -> dict[str, Any]:

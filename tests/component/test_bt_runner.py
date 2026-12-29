@@ -572,3 +572,27 @@ def test_run_round_never_sends_a_task_that_requires_approval():
 
     assert task.error_code == "SKILL_NOT_DISPATCHABLE"
     assert gateway.executed_tasks == []
+
+
+def test_deadline_monitor_reports_without_changing_execution():
+    from datetime import UTC, datetime, timedelta
+
+    from robo_claw_maestro.application.deadline import (
+        DeadlineMonitor,
+        FixedDurations,
+        set_mission_deadline,
+    )
+
+    orchestrator, runner, gateway, registry = make_fleet()
+    runner._deadlines = DeadlineMonitor(FixedDurations({}))
+    mission = tidy_mission(registry)
+    set_mission_deadline(mission, deadline_at=datetime.now(UTC) - timedelta(seconds=1))
+    orchestrator.create(mission)
+
+    finished = run_tree(orchestrator, runner)
+
+    assert finished.status is MissionStatus.SUCCEEDED  # execution is unchanged
+    kinds = [event.event_type for event in orchestrator.events.list("m1")]
+    assert "mission.deadline_missed" in kinds
+    assert "mission.deadline_met" not in kinds
+    assert runner.snapshot("m1")["deadline"]["deadline_at"]

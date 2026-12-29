@@ -48,6 +48,17 @@ class Settings:
     battery_exempt_robot_ids: frozenset[str] = frozenset()
     # Experiments only: path to a fault-injection plan (JSON). Empty disables injection.
     fault_plan_path: str = ""
+    # Mission deadlines: timeouts and thresholds for decision times (application/deadline.py).
+    deadline_dispatch_latency_sec: float = 1.0
+    deadline_observe_sec: float = 2.0
+    deadline_margin_sec: float = 5.0
+    deadline_check_timeout_sec: float = 4.0
+    deadline_duration_quantile: float = 0.95
+    deadline_confirm_delta: float = 0.05
+    # Durations for lead times: JSON {"robot|skill" or "*|skill": seconds}, and/or a fitted
+    # outcome model (scripts/experiment.py fit-model). The model is used first.
+    skill_durations_json: str = ""
+    outcome_model_path: str = ""
     robots: tuple[dict[str, Any], ...] = ()
 
     @classmethod
@@ -116,7 +127,37 @@ class Settings:
         replay_limit = int(os.getenv("MAESTRO_EVENT_STREAM_REPLAY_LIMIT", "200"))
         if replay_limit < 0:
             raise ValueError("MAESTRO_EVENT_STREAM_REPLAY_LIMIT must not be negative")
+        deadline_values = {}
+        for name, env, default in (
+            ("deadline_dispatch_latency_sec", "MAESTRO_DEADLINE_DISPATCH_LATENCY_SEC", "1"),
+            ("deadline_observe_sec", "MAESTRO_DEADLINE_OBSERVE_SEC", "2"),
+            ("deadline_margin_sec", "MAESTRO_DEADLINE_MARGIN_SEC", "5"),
+            ("deadline_check_timeout_sec", "MAESTRO_DEADLINE_CHECK_TIMEOUT_SEC", "4"),
+        ):
+            value = float(os.getenv(env, default))
+            if value < 0:
+                raise ValueError(f"{env} must not be negative")
+            deadline_values[name] = value
+        for name, env, default in (
+            ("deadline_duration_quantile", "MAESTRO_DEADLINE_DURATION_QUANTILE", "0.95"),
+            ("deadline_confirm_delta", "MAESTRO_DEADLINE_CONFIRM_DELTA", "0.05"),
+        ):
+            value = float(os.getenv(env, default))
+            if not 0 < value < 1:
+                raise ValueError(f"{env} must be between 0 and 1")
+            deadline_values[name] = value
+        skill_durations_json = os.getenv("MAESTRO_SKILL_DURATIONS_JSON", "").strip()
+        if skill_durations_json:
+            try:
+                parsed_durations = json.loads(skill_durations_json)
+            except json.JSONDecodeError as exc:
+                raise ValueError("MAESTRO_SKILL_DURATIONS_JSON must be valid JSON") from exc
+            if not isinstance(parsed_durations, dict):
+                raise ValueError("MAESTRO_SKILL_DURATIONS_JSON must be a JSON object")
         return cls(
+            **deadline_values,
+            skill_durations_json=skill_durations_json,
+            outcome_model_path=os.getenv("MAESTRO_OUTCOME_MODEL_PATH", "").strip(),
             database_url=database_url,
             host=os.getenv("MAESTRO_HOST", "0.0.0.0"),
             port=port,

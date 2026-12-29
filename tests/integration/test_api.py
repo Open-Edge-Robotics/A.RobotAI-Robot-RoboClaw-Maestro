@@ -394,3 +394,32 @@ def test_goal_plan_carries_behavior_tree_that_runs_robot_skills():
         assert missions[0]["status"] == "SUCCEEDED"
         assert missions[0]["behavior_tree_run"]["status"] == "SUCCEEDED"
         assert gateway.executed_skills[0]["skill_name"] == "get_status"
+
+
+def test_mission_deadline_is_set_on_create_and_by_endpoint():
+    from datetime import UTC, datetime
+
+    client = make_client()
+    created = client.post(
+        "/api/v1/missions",
+        json={"mission_id": "m-dl", "goal": "clear the kitchen", "deadline_sec": 120},
+    )
+    assert created.status_code == 200
+    stored = datetime.fromisoformat(created.json()["constraints"]["deadline_at"])
+    remaining = (stored - datetime.now(UTC)).total_seconds()
+    assert 100 < remaining <= 120
+
+    updated = client.post(
+        "/api/v1/missions/m-dl/deadline", json={"deadline_at": "2027-01-01T00:00:00+00:00"}
+    )
+    assert updated.status_code == 200
+    assert updated.json()["deadline_at"] == "2027-01-01T00:00:00+00:00"
+
+    both = client.post(
+        "/api/v1/missions/m-dl/deadline",
+        json={"deadline_at": "2027-01-01T00:00:00+00:00", "deadline_sec": 5},
+    )
+    assert both.status_code == 400
+    cleared = client.post("/api/v1/missions/m-dl/deadline", json={})
+    assert cleared.json()["deadline_at"] is None
+    assert client.post("/api/v1/missions/none/deadline", json={}).status_code == 404

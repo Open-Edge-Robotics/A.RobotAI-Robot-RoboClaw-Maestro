@@ -71,3 +71,25 @@ def test_fault_injection_is_disabled_unless_plan_path_is_set(monkeypatch):
     assert Settings.from_env().fault_plan_path == ""
     monkeypatch.setenv("MAESTRO_FAULT_PLAN_PATH", " experiments/plan.json ")
     assert Settings.from_env().fault_plan_path == "experiments/plan.json"
+
+
+def test_deadline_settings_from_env(monkeypatch):
+    import pytest
+
+    from robo_claw_maestro.config import Settings
+
+    monkeypatch.setenv("MAESTRO_DEADLINE_MARGIN_SEC", "7")
+    monkeypatch.setenv("MAESTRO_DEADLINE_DURATION_QUANTILE", "0.9")
+    monkeypatch.setenv("MAESTRO_SKILL_DURATIONS_JSON", '{"*|clear_table": 15}')
+    settings = Settings.from_env()
+    assert settings.deadline_margin_sec == 7.0
+    assert settings.deadline_duration_quantile == 0.9
+    assert settings.deadline_check_timeout_sec == 4.0
+    assert settings.skill_durations_json == '{"*|clear_table": 15}'
+    monkeypatch.setenv("MAESTRO_DEADLINE_DURATION_QUANTILE", "1.5")
+    with pytest.raises(ValueError):
+        Settings.from_env()
+    monkeypatch.setenv("MAESTRO_DEADLINE_DURATION_QUANTILE", "0.9")
+    monkeypatch.setenv("MAESTRO_SKILL_DURATIONS_JSON", "[1]")
+    with pytest.raises(ValueError):
+        Settings.from_env()
