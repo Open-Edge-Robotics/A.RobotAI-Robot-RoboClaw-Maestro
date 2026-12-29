@@ -45,11 +45,14 @@ def test_compare_rejects_assumed_failure_and_counts():
     items = scenarios(2, seed=0)
     replies = [json.dumps(RETRY), "not json"] * len(items)
     provider = FakeLlmProvider(replies)
-    outcomes = asyncio.run(compare(provider, items))
+    outcomes = asyncio.run(compare(provider, items, model="fake:m1"))
     assert len(provider.requests) == 2 * len(items)
     parsed = [item for item in outcomes if item.parsed]
     assert parsed and all(not item.admitted for item in parsed)
     assert all("precondition" in item.rejected_steps for item in parsed)
+    assert {item.model for item in outcomes} == {"fake:m1"}
+    assert "precondition" in {r["step"] for r in parsed[0].rejections}
     rows = {row["mode"]: row for row in summarize(outcomes)}
+    assert rows[INPUT_RAW]["model"] == "fake:m1"
     assert rows[INPUT_RAW]["parsed"] == len(items)
     assert rows[INPUT_EVIDENCE]["parsed"] == 0

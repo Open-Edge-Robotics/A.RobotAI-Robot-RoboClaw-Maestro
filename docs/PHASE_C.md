@@ -75,6 +75,8 @@ python scripts/experiment.py llm-compare --scenarios 40
 
 출력: `phase_c_outcomes.jsonl`(미션별), `phase_c_summary.{json,csv}`(조건×정책별 평균과 95% bootstrap CI), `sensitivity.{json,csv}`, `llm_proposals.jsonl`, `llm_summary.{json,csv}`.
 
+`llm-compare`는 모델 이름(`<MAESTRO_LLM_PROVIDER>:<MAESTRO_LLM_MODEL>`)을 제안마다 기록합니다. 모델을 바꿔 같은 `--output-dir`로 다시 실행하면 `llm_proposals.jsonl`에 누적되고, 같은 모델을 다시 실행하면 그 모델의 이전 결과만 바뀝니다. `llm_summary`는 (model, 입력) 쌍마다 한 줄입니다. 제안마다 거부 사유(`rejections`: step, path, message)도 남습니다.
+
 모든 정책은 같은 미션, 같은 결과 난수, 같은 고장 난수를 씁니다. 그래서 정책 간 차이는 결정 방식에서만 생깁니다. 가상 시간이라 100 미션 × 5 정책 × 3 조건도 수 초면 끝납니다.
 
 ### 측정값 (`MEASURES`)

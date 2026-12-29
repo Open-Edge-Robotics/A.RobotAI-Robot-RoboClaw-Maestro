@@ -111,6 +111,8 @@ class ProposalOutcome:
     relies_on_unobserved: bool = False
     incorrect_if_run: bool = False
     raw: str = ""
+    model: str = ""  # "<provider>:<model>" that produced the proposal
+    rejections: list[dict[str, str]] = field(default_factory=list)  # step, path, message
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -158,7 +160,13 @@ async def compare(
     *,
     modes: Sequence[str] = (INPUT_RAW, INPUT_EVIDENCE),
     timeout_sec: float = 60.0,
+    model: str = "",
 ) -> list[ProposalOutcome]:
+    """Ask ``provider`` for one proposal per scenario and input mode, then admit it.
+
+    ``model`` names the provider and model (``"openai:gpt-4o"``); it is stored with every
+    outcome so runs of several models can be pooled and summarized together.
+    """
     outcomes = []
     for scenario in items:
         for mode in modes:
@@ -166,7 +174,9 @@ async def compare(
             text = await provider.complete(system, user, timeout_sec)
             proposal = _parse(text)
             if proposal is None:
-                outcomes.append(ProposalOutcome(scenario.scenario_id, mode, False, False, raw=text))
+                outcomes.append(
+                    ProposalOutcome(scenario.scenario_id, mode, False, False, raw=text, model=model)
+                )
                 continue
             result: AdmissionResult = admit_subtree(
                 proposal,
@@ -186,6 +196,8 @@ async def compare(
                     relies,
                     incorrect and result.admitted,
                     text,
+                    model,
+                    [item.to_dict() for item in result.rejections],
                 )
             )
     return outcomes
@@ -193,8 +205,8 @@ async def compare(
 
 def summarize(outcomes: Sequence[ProposalOutcome]) -> list[dict[str, Any]]:
     rows = []
-    for mode in sorted({item.mode for item in outcomes}):
-        items = [item for item in outcomes if item.mode == mode]
+    for model, mode in sorted({(item.model, item.mode) for item in outcomes}):
+        items = [item for item in outcomes if (item.model, item.mode) == (model, mode)]
         parsed = [item for item in items if item.parsed]
         rejected: dict[str, int] = {}
         for item in parsed:
@@ -202,6 +214,7 @@ def summarize(outcomes: Sequence[ProposalOutcome]) -> list[dict[str, Any]]:
                 rejected[step] = rejected.get(step, 0) + 1
         rows.append(
             {
+                "model": model,
                 "mode": mode,
                 "proposals": len(items),
                 "parsed": len(parsed),

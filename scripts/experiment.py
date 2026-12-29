@@ -244,20 +244,44 @@ def run_sensitivity_cmd(args: argparse.Namespace) -> int:
 def run_llm_compare_cmd(args: argparse.Namespace) -> int:
     from robo_claw_maestro.adapters.llm.factory import build_llm_provider
     from robo_claw_maestro.config import Settings
-    from robo_claw_maestro.experiment.llm_comparison import compare, scenarios, summarize
+    from robo_claw_maestro.experiment.llm_comparison import (
+        ProposalOutcome,
+        compare,
+        scenarios,
+        summarize,
+    )
 
-    provider = build_llm_provider(Settings.from_env())
+    settings = Settings.from_env()
+    provider = build_llm_provider(settings)
     if provider is None:
         raise SystemExit("set MAESTRO_LLM_PROVIDER (and model settings) to run llm-compare")
+    model = f"{settings.llm_provider}:{settings.llm_model}"
+    print(f"model {model}")
     outcomes = asyncio.run(
-        compare(provider, scenarios(args.scenarios, seed=args.seed), timeout_sec=args.timeout)
+        compare(
+            provider,
+            scenarios(args.scenarios, seed=args.seed),
+            timeout_sec=args.timeout,
+            model=model,
+        )
     )
     out = Path(args.output_dir)
     out.mkdir(parents=True, exist_ok=True)
-    with (out / "llm_proposals.jsonl").open("w", encoding="utf-8") as handle:
-        for item in outcomes:
+    # One file for all models: a new run replaces the earlier proposals of the same model
+    # and keeps the others, so the summary has one row per (model, input).
+    proposals = out / "llm_proposals.jsonl"
+    earlier = []
+    if proposals.exists():
+        earlier = [
+            ProposalOutcome(**json.loads(line))
+            for line in proposals.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    pooled = [item for item in earlier if item.model != model] + outcomes
+    with proposals.open("w", encoding="utf-8") as handle:
+        for item in pooled:
             handle.write(json.dumps(item.to_dict(), ensure_ascii=False) + "\n")
-    rows = summarize(outcomes)
+    rows = summarize(pooled)
     _write_summary(rows, out, "llm_summary")
     for row in rows:
         print(json.dumps(row, ensure_ascii=False))
