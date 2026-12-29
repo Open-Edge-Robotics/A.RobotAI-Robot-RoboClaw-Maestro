@@ -370,6 +370,14 @@ class FleetControlHub(pb2_grpc.FleetControlServicer):
         session = self._sessions.get(robot_id)
         return session.progress.get(command_id) if session is not None else None
 
+    def progress_for_key(self, robot_id: str, idempotency_key: str) -> CommandRecord | None:
+        """Latest report for a command identified by its idempotency key."""
+        session = self._sessions.get(robot_id)
+        if session is None or not idempotency_key:
+            return None
+        matches = [r for r in session.progress.values() if r.idempotency_key == idempotency_key]
+        return matches[-1] if matches else None
+
     def late_results(self, robot_id: str) -> list[CommandRecord]:
         """Final results that arrived with no waiting request, oldest first."""
         session = self._sessions.get(robot_id)

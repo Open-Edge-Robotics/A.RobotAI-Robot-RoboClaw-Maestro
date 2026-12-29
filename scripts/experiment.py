@@ -5,13 +5,17 @@
   fit-model         attempts CSV -> outcome model JSON + Kaplan-Meier CSV (Phase A)
   label-template    fault log -> CSV for ground-truth labeling           (Phase B)
   evaluate          model + fault log + labels -> scores and reliability (Phase B, H1)
+  phase-c           policy comparison P1-P5 in the emulated fleet        (Phase C)
+  sensitivity       P5 under varied duplicate cost, quantile q, margin m (Phase C)
+  llm-compare       raw record vs evidence summary as language-model input (Phase C)
 
-See docs/EXPERIMENT_STAGE1_CHANGES.md for the full procedure.
+See docs/EXPERIMENT_STAGE1_CHANGES.md and docs/PHASE_C.md for the full procedure.
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import csv
 import json
 import sys
@@ -121,6 +125,145 @@ def run_evaluate(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- Phase C
+def _flatten(row: dict, prefix: str = "") -> dict:
+    flat: dict = {}
+    for key, value in row.items():
+        name = f"{prefix}{key}"
+        if isinstance(value, dict):
+            flat.update(_flatten(value, f"{name}."))
+        else:
+            flat[name] = value
+    return flat
+
+
+def _write_summary(rows: list[dict], out: Path, stem: str) -> None:
+    (out / f"{stem}.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    flat = [_flatten(row) for row in rows]
+    if flat:
+        fields = list(dict.fromkeys(key for row in flat for key in row))
+        with (out / f"{stem}.csv").open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(flat)
+
+
+def _conditions(names: list[str] | None):
+    from robo_claw_maestro.experiment.phase_c import DEFAULT_CONDITIONS, Condition
+
+    if not names:
+        return list(DEFAULT_CONDITIONS)
+    known = {item.name: item for item in DEFAULT_CONDITIONS}
+    result = []
+    for name in names:
+        if name in known:
+            result.append(known[name])
+        elif name.startswith("faults_"):
+            result.append(Condition(name, int(name.split("_", 1)[1]) / 100.0))
+        else:
+            raise SystemExit(f"unknown condition {name!r} (no_fault or faults_<percent>)")
+    return result
+
+
+def _run_settings(args: argparse.Namespace):
+    from robo_claw_maestro.experiment.phase_c import RunSettings
+
+    return RunSettings(fixed_timeout_sec=args.fixed_timeout)
+
+
+def _model(path: str | None):
+    if not path:
+        return None
+    return OutcomeModel.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+
+
+def run_phase_c_cmd(args: argparse.Namespace) -> int:
+    from robo_claw_maestro.experiment.phase_c import (
+        generate_missions,
+        outcome_to_json,
+        run_phase_c,
+        summarize,
+    )
+
+    missions = generate_missions(
+        args.missions, seed=args.seed, deadline_factor=args.deadline_factor
+    )
+    outcomes = run_phase_c(
+        missions,
+        args.policies,
+        _conditions(args.conditions),
+        settings=_run_settings(args),
+        model=_model(args.model),
+    )
+    out = Path(args.output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    with (out / "phase_c_outcomes.jsonl").open("w", encoding="utf-8") as handle:
+        for item in outcomes:
+            handle.write(outcome_to_json(item) + "\n")
+    rows = summarize(outcomes, resamples=args.resamples, seed=args.seed)
+    _write_summary(rows, out, "phase_c_summary")
+    for row in rows:
+        parts = [f"{row['condition']:10s} {row['policy']:7s} n={row['missions']:3d}"]
+        for measure in (
+            "duplicates",
+            "premature",
+            "incorrect_recoveries",
+            "recovery_delay_sec",
+            "deadline_missed",
+            "escalations",
+        ):
+            value = row.get(measure)
+            parts.append(f"{measure}={'-' if value is None else format(value['mean'], '.3f')}")
+        print(" ".join(parts))
+    print(f"results written to {out}")
+    return 0
+
+
+def run_sensitivity_cmd(args: argparse.Namespace) -> int:
+    from robo_claw_maestro.experiment.phase_c import generate_missions, sensitivity
+
+    missions = generate_missions(
+        args.missions, seed=args.seed, deadline_factor=args.deadline_factor
+    )
+    (condition,) = _conditions([args.condition])
+    rows = sensitivity(
+        missions,
+        condition,
+        duplicate_scales=args.duplicate_scales,
+        quantiles=args.quantiles,
+        margins=args.margins,
+        base=_run_settings(args),
+    )
+    out = Path(args.output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    _write_summary(rows, out, "sensitivity")
+    print(f"{len(rows)} settings written to {out}")
+    return 0
+
+
+def run_llm_compare_cmd(args: argparse.Namespace) -> int:
+    from robo_claw_maestro.adapters.llm.factory import build_llm_provider
+    from robo_claw_maestro.config import Settings
+    from robo_claw_maestro.experiment.llm_comparison import compare, scenarios, summarize
+
+    provider = build_llm_provider(Settings.from_env())
+    if provider is None:
+        raise SystemExit("set MAESTRO_LLM_PROVIDER (and model settings) to run llm-compare")
+    outcomes = asyncio.run(
+        compare(provider, scenarios(args.scenarios, seed=args.seed), timeout_sec=args.timeout)
+    )
+    out = Path(args.output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    with (out / "llm_proposals.jsonl").open("w", encoding="utf-8") as handle:
+        for item in outcomes:
+            handle.write(json.dumps(item.to_dict(), ensure_ascii=False) + "\n")
+    rows = summarize(outcomes)
+    _write_summary(rows, out, "llm_summary")
+    for row in rows:
+        print(json.dumps(row, ensure_ascii=False))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -157,6 +300,42 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--labels", default="experiments/labels.csv")
     p.add_argument("--output-dir", default="experiments/results")
     p.set_defaults(handler=run_evaluate)
+
+    p = sub.add_parser("phase-c", help="policy comparison in the emulated fleet")
+    p.add_argument("--missions", type=int, default=100)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument(
+        "--policies",
+        nargs="*",
+        default=["P1", "P2", "P3", "P4", "P5"],
+        help="P1..P5; P1@<sec> sets the fixed timeout of that run",
+    )
+    p.add_argument("--conditions", nargs="*", help="no_fault, faults_<percent>")
+    p.add_argument("--deadline-factor", type=float, default=2.5)
+    p.add_argument("--fixed-timeout", type=float, default=60.0)
+    p.add_argument("--model", help="outcome model JSON (default: assumed skill models)")
+    p.add_argument("--resamples", type=int, default=1000)
+    p.add_argument("--output-dir", default="experiments/phase_c")
+    p.set_defaults(handler=run_phase_c_cmd)
+
+    p = sub.add_parser("sensitivity", help="P5 under varied costs, quantile and margin")
+    p.add_argument("--missions", type=int, default=30)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--condition", default="faults_20")
+    p.add_argument("--deadline-factor", type=float, default=2.5)
+    p.add_argument("--fixed-timeout", type=float, default=60.0)
+    p.add_argument("--duplicate-scales", type=float, nargs="*", default=[0.1, 1.0, 10.0])
+    p.add_argument("--quantiles", type=float, nargs="*", default=[0.9, 0.95, 0.99])
+    p.add_argument("--margins", type=float, nargs="*", default=[2.0, 5.0, 10.0])
+    p.add_argument("--output-dir", default="experiments/phase_c")
+    p.set_defaults(handler=run_sensitivity_cmd)
+
+    p = sub.add_parser("llm-compare", help="raw record vs evidence summary as LLM input")
+    p.add_argument("--scenarios", type=int, default=40)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--timeout", type=float, default=60.0)
+    p.add_argument("--output-dir", default="experiments/phase_c")
+    p.set_defaults(handler=run_llm_compare_cmd)
 
     args = parser.parse_args(argv)
     for name in ("output", "km_output"):

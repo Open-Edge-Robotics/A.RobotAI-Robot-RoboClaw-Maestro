@@ -41,6 +41,7 @@ from robo_claw_maestro.application.deadline import (
     set_mission_deadline,
 )
 from robo_claw_maestro.application.mission_orchestrator import MissionOrchestrator
+from robo_claw_maestro.application.recovery import RecoveryController
 from robo_claw_maestro.application.robot_monitor import RobotMonitor
 from robo_claw_maestro.application.robot_registry import RobotRegistry
 from robo_claw_maestro.domain.approval import ApprovalRequest
@@ -147,6 +148,7 @@ def create_app(
     behavior_trees: BehaviorTreeStore | None = None,
     tree_runner: MissionTreeRunner | None = None,
     deadline_monitor: DeadlineMonitor | None = None,
+    recovery: RecoveryController | None = None,
 ):
     """Create the HTTP app.
 
@@ -271,6 +273,7 @@ def create_app(
         registry,
         approval_service=approval_service,
         deadline_monitor=deadline_monitor,
+        recovery=recovery,
     )
 
     def mission_view(mission: Mission) -> dict[str, Any]:

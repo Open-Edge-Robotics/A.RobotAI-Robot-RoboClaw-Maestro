@@ -20,7 +20,7 @@ from typing import Any
 
 COMPOSITES = {"Sequence", "Fallback", "Parallel"}
 LEAVES = {"Action", "Condition", "AlwaysSuccess", "SleepBetweenCycles"}
-CONDITIONS = {"CheckBatterySufficient", "RobotOnline", "RobotAtPose"}
+CONDITIONS = {"CheckBatterySufficient", "RobotOnline", "RobotAtPose", "EffectObserved"}
 # Percentage points between the battery guard's trip level and its resume level.
 BATTERY_HYSTERESIS_PCT = 10
 MAX_NODES = 500
@@ -361,6 +361,8 @@ def _condition_param_errors(node: dict[str, Any]) -> list[str]:
             errors.append("RobotAtPose에는 숫자 x, y가 필요합니다.")
         if "radius" in params and not _positive(params["radius"]):
             errors.append("radius는 0보다 커야 합니다.")
+    if kind == "EffectObserved" and not str(params.get("effect") or "").strip():
+        errors.append("EffectObserved에는 params.effect가 필요합니다.")
     if kind == "CheckBatterySufficient" and "resume_pct" in params:
         try:
             if float(params["resume_pct"]) < float(params.get("min_pct", 20)):

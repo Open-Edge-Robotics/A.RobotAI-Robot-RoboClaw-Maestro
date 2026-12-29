@@ -34,10 +34,19 @@ from robo_claw_maestro.domain.mission import Mission, MissionStatus
 from robo_claw_maestro.domain.policies import battery_guard
 from robo_claw_maestro.domain.robot import RobotConnectionState
 from robo_claw_maestro.domain.task import InvalidTaskTransition, Task, TaskStatus
+from robo_claw_maestro.ports.evidence import ConditionObserver
 
 from .approval_service import ApprovalService
-from .deadline import DeadlineMonitor, DeadlineNotice
+from .deadline import DeadlineMonitor, DeadlineNotice, recovery_steps
 from .mission_orchestrator import MissionOrchestrator
+from .recovery import (
+    EVIDENCE_HUMAN,
+    EVIDENCE_OBSERVED,
+    REPORTED_EVIDENCE,
+    RecoveryController,
+    ResolutionKind,
+    UnknownAction,
+)
 from .robot_registry import RobotRegistry
 from .task_dispatcher import skill_arguments
 
@@ -211,9 +220,20 @@ class MissionTreeRunner:
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         approval_service: ApprovalService | None = None,
         deadline_monitor: DeadlineMonitor | None = None,
+        recovery: RecoveryController | None = None,
+        observer: ConditionObserver | None = None,
+        wall_clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        robot_wait_sec: float = 0.0,
     ) -> None:
         self._approvals = approval_service
         self._deadlines = deadline_monitor
+        # Recovery policy for UNKNOWN results (paper §4.4); None keeps the hold behavior.
+        self._recovery = recovery
+        # Fresh observations for EffectObserved conditions (paper §4.3).
+        self._observer = observer if observer is not None else getattr(recovery, "observer", None)
+        self._wall_clock = wall_clock
+        # How long an Action waits for its robot to become usable again (0: fail at once).
+        self._robot_wait_sec = robot_wait_sec
         self._orchestrator = orchestrator
         self._registry = registry
         self._poll = poll_sec
@@ -587,6 +607,15 @@ class MissionTreeRunner:
         kind = spec.get("condition")
         params = spec.get("params") or {}
         robot_id = str(spec.get("robot_id") or "")
+        if kind == "EffectObserved":
+            # Only a fresh observation counts; a robot report is never an observation.
+            if self._observer is None:
+                return False, {"message": "관찰자 없음 (EffectObserved)"}
+            value = self._observer.observe(spec)
+            effect = params.get("effect", "")
+            if value is None:
+                return False, {"message": f"{effect} 관찰 불가"}
+            return bool(value), {"message": f"{effect} 관찰={'참' if value else '거짓'}"}
         if kind not in {"CheckBatterySufficient", "RobotOnline", "RobotAtPose"}:
             return False, {"message": f"알 수 없는 조건: {kind}"}
         try:
@@ -831,6 +860,13 @@ class MissionTreeRunner:
                     "message": f"Task 상태 {task.status.value}: {task.error_message}".rstrip(": "),
                 }
             robot_id, note = self._choose_robot(task, planned)
+            waited = 0.0
+            while robot_id is None and waited < self._robot_wait_sec:
+                await self._sleep(self._poll)
+                waited += self._poll
+                if not await self._checkpoint(run, handle):
+                    return FAILURE, {"message": handle.stop_message()}
+                robot_id, note = self._choose_robot(task, planned)
             if robot_id is None:
                 return FAILURE, {"robot_id": planned, "message": note}
             dispatcher = self._orchestrator.dispatcher
@@ -859,6 +895,7 @@ class MissionTreeRunner:
                 handle.robot_id = robot_id
                 handle.in_flight = True
                 run.mark(path, RUNNING, robot_id=robot_id, message=note or "로봇에서 실행 중")
+                sent_at = self._recovery.clock() if self._recovery is not None else 0.0
                 try:
                     result = await dispatcher.dispatch(
                         task, robot_id, approved=approved_for.get(robot_id) is not None
@@ -884,13 +921,30 @@ class MissionTreeRunner:
                 },
                 aggregate=("task", task.task_id),
             )
-            if task.status is TaskStatus.UNKNOWN and postcondition is not None:
+            recovery = self._recovery
+            if (
+                task.status is TaskStatus.UNKNOWN
+                and postcondition is not None
+                and (recovery is None or recovery.uses_evidence)
+            ):
                 resolved = self._resolve_unknown(task, postcondition, run)
                 if resolved is not None:
                     self._orchestrator.persist(mission)
                     return SUCCESS, {"robot_id": robot_id, "message": resolved}
+            if task.status is TaskStatus.UNKNOWN and recovery is not None:
+                outcome = await self._recover(
+                    task, robot_id, path, run, handle, postcondition, sent_at
+                )
+                self._orchestrator.persist(mission)
+                if outcome is not None:
+                    return outcome
+                planned = robot_id
+                continue
             self._orchestrator.persist(mission)
             if task.status is TaskStatus.SUCCEEDED:
+                gate = self._confirm_report(task, postcondition, run)
+                if gate is not None:
+                    return FAILURE, {"robot_id": robot_id, "message": gate}
                 return SUCCESS, {"robot_id": robot_id, "message": note or "성공"}
             if handle.halted:
                 return FAILURE, {"robot_id": robot_id, "message": handle.stop_message()}
@@ -900,6 +954,260 @@ class MissionTreeRunner:
                 "robot_id": robot_id,
                 "message": f"{task.status.value}: {task.error_message}".rstrip(": "),
             }
+
+    # ---------------------------------------------------------------- recovery
+    async def _recover(
+        self,
+        task: Task,
+        robot_id: str,
+        path: str,
+        run: TreeRun,
+        handle: ActionHandle,
+        postcondition: dict[str, Any] | None,
+        sent_at: float,
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Let the recovery policy settle an UNKNOWN result; ``None`` means retry now."""
+        recovery = self._recovery
+        assert recovery is not None
+        action = UnknownAction(
+            task=task,
+            robot_id=robot_id,
+            mission=run.mission,
+            accepted_at=sent_at,
+            last_contact_at=recovery.clock(),
+            postcondition=postcondition,
+            robots=self._registry.list(),
+        )
+        run.mark(path, RUNNING, robot_id=robot_id, message="결과 불명: 복구 정책 검토 중")
+        resolution = await recovery.resolve(
+            action,
+            lambda kind, payload: self._event(run, kind, payload, aggregate=("task", task.task_id)),
+        )
+        self._event(
+            run,
+            "recovery.resolved",
+            {
+                "task_id": task.task_id,
+                "robot_id": robot_id,
+                "kind": resolution.kind.value,
+                "evidence": resolution.evidence,
+                "backup_robot_id": resolution.robot_id,
+                "message": resolution.message,
+            },
+            aggregate=("task", task.task_id),
+        )
+        if handle.halted:
+            return FAILURE, {"robot_id": robot_id, "message": handle.stop_message()}
+        if resolution.kind is ResolutionKind.SUCCEEDED:
+            if resolution.evidence in {EVIDENCE_OBSERVED, EVIDENCE_HUMAN}:
+                task.mark_satisfied(resolution.message)
+            else:
+                task.transition_to(TaskStatus.SUCCEEDED)
+                task.result = {"recovered_by": resolution.evidence, "reason": resolution.message}
+                task.error_code = ""
+                task.error_message = ""
+            if resolution.evidence in REPORTED_EVIDENCE and resolution.evidence != "acknowledged":
+                gate = self._confirm_report(task, postcondition, run)
+                if gate is not None:
+                    return FAILURE, {"robot_id": robot_id, "message": gate}
+            return SUCCESS, {"robot_id": robot_id, "message": resolution.message}
+        if resolution.kind is ResolutionKind.RETRY:
+            # A policy-approved new attempt: extend the budget by exactly one attempt.
+            task.max_attempts = max(task.max_attempts, task.attempt_count + 1)
+            task.prepare_retry()
+            return None
+        if resolution.kind is ResolutionKind.BACKUP:
+            return await self._run_backup(
+                task,
+                robot_id,
+                resolution.robot_id,
+                resolution.staged,
+                path,
+                run,
+                handle,
+                postcondition,
+            )
+        if resolution.kind is ResolutionKind.FAILED:
+            task.error_code = "RECOVERY_FAILED"
+            task.error_message = resolution.message
+            task.transition_to(TaskStatus.FAILED)
+        return FAILURE, {"robot_id": robot_id, "message": f"UNKNOWN: {resolution.message}"}
+
+    def _confirm_report(
+        self, task: Task, postcondition: dict[str, Any] | None, run: TreeRun
+    ) -> str | None:
+        """A reported success gates dependents only after an observation (paper §4.3).
+
+        Returns a failure message when a fresh observation contradicts the report. Without
+        an observer the report is used, and that reliance is recorded as an event.
+        """
+        recovery = self._recovery
+        if recovery is None or not recovery.uses_evidence or postcondition is None:
+            return None
+        if not recovery.settings.observe_reported_success:
+            return None
+        value = self._observer.observe(postcondition) if self._observer is not None else None
+        if value is None:
+            self._event(
+                run,
+                "task.report_relied_on",
+                {"task_id": task.task_id, "reason": "no observer for the effect"},
+                aggregate=("task", task.task_id),
+            )
+            return None
+        if value:
+            return None
+        self._event(
+            run,
+            "task.report_contradicted",
+            {"task_id": task.task_id, "condition": postcondition.get("condition")},
+            aggregate=("task", task.task_id),
+        )
+        return "보고된 성공이 관찰로 확인되지 않아 의존 작업을 시작하지 않습니다."
+
+    async def _run_backup(
+        self,
+        task: Task,
+        original_robot: str,
+        backup_robot: str,
+        staged: bool,
+        path: str,
+        run: TreeRun,
+        handle: ActionHandle,
+        postcondition: dict[str, Any] | None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Run the recovery plan of ``task`` on ``backup_robot`` (paper §3.5, §4.4).
+
+        The backup repeats the chain the original robot ran up to ``task`` (for example
+        ``navigate_to`` then ``clear_table``). With ``staged`` the last, unsafe step starts
+        only after the backup's own observation shows the effect is still absent and the
+        task's resources are free; an observed effect settles the original task instead.
+        """
+        mission = run.mission
+        recovery = self._recovery
+        assert recovery is not None
+        steps = recovery_steps(mission, task, backup_robot)
+        chain = []
+        for step in steps:
+            chain.append(step)
+            if step.task_id == task.task_id:
+                break
+        number = sum(1 for item in mission.tasks.values() if item.params.get("backup_of")) + 1
+        self._event(
+            run,
+            "recovery.backup_started",
+            {
+                "task_id": task.task_id,
+                "original_robot_id": original_robot,
+                "backup_robot_id": backup_robot,
+                "staged": staged,
+                "steps": [f"{step.robot_id}:{step.skill_name}" for step in chain],
+            },
+            aggregate=("task", task.task_id),
+        )
+        for index, step in enumerate(chain):
+            source = mission.tasks[step.task_id]
+            last = step.task_id == task.task_id
+            if last and staged:
+                gate = await self._staged_gate(task, postcondition, run, handle)
+                if gate == "satisfied":
+                    return SUCCESS, {
+                        "robot_id": backup_robot,
+                        "message": "대체 로봇 관찰: 이미 성립",
+                    }
+                if gate:
+                    return FAILURE, {"robot_id": backup_robot, "message": gate}
+            params = {
+                key: value
+                for key, value in source.params.items()
+                if key not in {"preferred_robot_id", "followup_of", "peer_request"}
+            }
+            params.update({"preferred_robot_id": backup_robot, "backup_of": task.task_id})
+            copy = Task(
+                task_id=f"{source.task_id}-bk{number}-{index + 1}",
+                mission_id=mission.mission_id,
+                instruction=source.instruction,
+                task_type=source.task_type,
+                skill_name=source.skill_name,
+                params=params,
+                required_capabilities=set(source.required_capabilities),
+                timeout_sec=source.timeout_sec,
+                cycle=source.cycle,
+            )
+            mission.add_task(copy)
+            child = f"{path}.backup{number}.{index}"
+            run.mark(child, RUNNING, task_id=copy.task_id, robot_id=backup_robot)
+            result, detail = await self._run_task(
+                copy, backup_robot, child, run, handle, postcondition if last else None
+            )
+            run.mark(child, result, task_id=copy.task_id, **detail)
+            if result != SUCCESS:
+                return FAILURE, {"robot_id": backup_robot, "message": detail.get("message", "")}
+        task.mark_satisfied(f"대체 로봇 {backup_robot}이 효과를 달성")
+        self._move_dependents(task, original_robot, backup_robot, run)
+        # The effect now belongs to the backup robot (its location, its held objects).
+        task.assigned_robot_id = backup_robot
+        task.attempted_robot_ids.add(backup_robot)
+        return SUCCESS, {"robot_id": backup_robot, "message": f"{backup_robot}로 복구"}
+
+    def _move_dependents(
+        self, task: Task, original_robot: str, backup_robot: str, run: TreeRun
+    ) -> None:
+        """Dependents planned on the original robot now run on the backup (recovery plan).
+
+        Their preconditions may be specific to the robot that ran the chain (for example
+        its location), so they follow the backup, as in ``deadline.recovery_steps``.
+        """
+        mission = run.mission
+        planned = mission.constraints.setdefault("planned_robots", {})
+        moved = []
+        for step in recovery_steps(mission, task, backup_robot):
+            item = mission.tasks.get(step.task_id)
+            if item is None or item.is_terminal or item.task_id == task.task_id:
+                continue
+            current = str(item.params.get("preferred_robot_id") or planned.get(item.task_id) or "")
+            if current not in {"", original_robot} or step.robot_id != backup_robot:
+                continue
+            item.params["preferred_robot_id"] = backup_robot
+            planned[item.task_id] = backup_robot
+            moved.append(item.task_id)
+        if moved:
+            self._event(
+                run,
+                "recovery.dependents_moved",
+                {"task_id": task.task_id, "robot_id": backup_robot, "task_ids": moved},
+                aggregate=("task", task.task_id),
+            )
+
+    async def _staged_gate(
+        self,
+        task: Task,
+        postcondition: dict[str, Any] | None,
+        run: TreeRun,
+        handle: ActionHandle,
+    ) -> str:
+        """``"satisfied"``, ``""`` (go ahead), or a reason not to run the unsafe step."""
+        recovery = self._recovery
+        assert recovery is not None
+        observer = self._observer
+        if observer is None or postcondition is None:
+            return "단계적 복구: 관찰 수단 없음"
+        resources = [str(item) for item in task.params.get("resources") or []]
+        waited = 0.0
+        while True:
+            value = observer.observe(postcondition)
+            if value:
+                task.mark_satisfied("대체 로봇의 관찰로 효과 확인")
+                return "satisfied"
+            if value is None:
+                return "단계적 복구: 효과를 관찰할 수 없음"
+            held = [r for r in resources if observer.resource_free(r) is False]
+            if not held:
+                return ""
+            if waited >= recovery.settings.gate_wait_sec or handle.halted:
+                return f"단계적 복구: 자원 사용 중 {held}"
+            await recovery.sleep(recovery.settings.review_sec)
+            waited += recovery.settings.review_sec
 
     def _resolve_unknown(
         self, task: Task, postcondition: dict[str, Any], run: TreeRun
@@ -967,7 +1275,12 @@ class MissionTreeRunner:
             if mission.status in {MissionStatus.READY, MissionStatus.PAUSED}:
                 mission.transition_to(MissionStatus.RUNNING)
             if result == SUCCESS:
-                every = all(task.status is TaskStatus.SUCCEEDED for task in mission.tasks.values())
+                # Backup attempts are means, not goals: the task they replaced decides.
+                every = all(
+                    task.status is TaskStatus.SUCCEEDED
+                    for task in mission.tasks.values()
+                    if not task.params.get("backup_of")
+                )
                 mission.transition_to(
                     MissionStatus.SUCCEEDED if every else MissionStatus.PARTIALLY_SUCCEEDED
                 )
@@ -999,7 +1312,10 @@ class MissionTreeRunner:
         if self._deadlines is None:
             return
         notices, snapshot = self._deadlines.review(
-            run.mission, self._registry.list(), review_interval_sec=self._poll
+            run.mission,
+            self._registry.list(),
+            now=self._wall_clock(),
+            review_interval_sec=self._poll,
         )
         run.deadline = snapshot
         for notice in notices:

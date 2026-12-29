@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 
@@ -218,7 +219,67 @@ def build_app():
         knowledge=knowledge,
         behavior_trees=BehaviorTreeStore(Path(settings.knowledge_dir) / "behavior_trees"),
         deadline_monitor=build_deadline_monitor(settings),
+        recovery=build_recovery(settings, fleet_hub),
     )
+
+
+def build_recovery(settings: Settings, fleet_hub: FleetControlHub | None):
+    """Recovery policy for UNKNOWN results; ``None`` keeps the hold-for-a-person behavior.
+
+    The execution-record check uses FleetControl when it is enabled. No condition
+    observer and no escalation handler are wired here yet, so an escalation holds the
+    task UNKNOWN for an operator as before.
+    """
+    if not settings.recovery_policy:
+        return None
+    from robo_claw_maestro.adapters.grpc.fleet_record_source import FleetControlRecordSource
+    from robo_claw_maestro.application.recovery import (
+        RecoveryController,
+        RecoverySettings,
+        SkillCosts,
+    )
+    from robo_claw_maestro.application.recovery_policy import CostSettings, build_policy
+
+    raw = json.loads(settings.recovery_costs_json) if settings.recovery_costs_json else {}
+    costs = CostSettings(
+        **{
+            key: float(raw[key])
+            for key in ("delay_per_sec", "human", "miss", "accept_threshold", "wrong_accept")
+            if key in raw
+        },
+        confirm_delta=settings.deadline_confirm_delta,
+    )
+    name = settings.recovery_policy
+    if name in {"P1", "P2", "P4"}:
+        policy = build_policy(name, timeout_sec=settings.recovery_fixed_timeout_sec)
+    else:
+        policy = build_policy(name, costs=costs)
+    monitor = build_deadline_monitor(settings)
+    model = None
+    if settings.outcome_model_path:
+        from robo_claw_maestro.experiment.outcome_model import OutcomeModel
+
+        model = OutcomeModel.from_dict(
+            json.loads(Path(settings.outcome_model_path).read_text(encoding="utf-8"))
+        )
+    controller = RecoveryController(
+        policy,
+        model=model,
+        settings=RecoverySettings(
+            review_sec=settings.recovery_review_sec,
+            max_new_attempts=settings.recovery_max_new_attempts,
+        ),
+        skill_costs=SkillCosts.from_dict(raw.get("skills") or {}),
+        records=FleetControlRecordSource(fleet_hub) if fleet_hub is not None else None,
+        durations=monitor.estimator,  # same durations as the deadline monitor
+        timing=monitor.timing,
+    )
+    logging.getLogger(__name__).warning(
+        "RECOVERY POLICY ENABLED: %s (record check: %s)",
+        name,
+        "FleetControl" if fleet_hub is not None else "none",
+    )
+    return controller
 
 
 def build_deadline_monitor(settings: Settings) -> DeadlineMonitor:

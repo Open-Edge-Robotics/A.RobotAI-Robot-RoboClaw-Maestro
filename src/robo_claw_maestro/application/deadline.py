@@ -318,6 +318,10 @@ class DeadlineMonitor:
         self.timing = timing or TimingSettings()
         self._sent: dict[str, set[tuple[str, str, int]]] = {}
 
+    @property
+    def estimator(self) -> DurationEstimator:
+        return self._estimator
+
     def forget(self, mission_id: str) -> None:
         self._sent.pop(mission_id, None)
 

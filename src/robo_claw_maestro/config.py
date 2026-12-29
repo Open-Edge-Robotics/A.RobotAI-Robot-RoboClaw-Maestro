@@ -59,6 +59,13 @@ class Settings:
     # outcome model (scripts/experiment.py fit-model). The model is used first.
     skill_durations_json: str = ""
     outcome_model_path: str = ""
+    # Recovery policy for UNKNOWN results (application/recovery_policy.py): "" = off (hold
+    # for a person, the previous behavior), or P1..P5. Costs: JSON, see docs/PHASE_C.md.
+    recovery_policy: str = ""
+    recovery_review_sec: float = 2.0
+    recovery_fixed_timeout_sec: float = 60.0
+    recovery_max_new_attempts: int = 2
+    recovery_costs_json: str = ""
     robots: tuple[dict[str, Any], ...] = ()
 
     @classmethod
@@ -154,7 +161,32 @@ class Settings:
                 raise ValueError("MAESTRO_SKILL_DURATIONS_JSON must be valid JSON") from exc
             if not isinstance(parsed_durations, dict):
                 raise ValueError("MAESTRO_SKILL_DURATIONS_JSON must be a JSON object")
+        recovery_policy = os.getenv("MAESTRO_RECOVERY_POLICY", "").strip()
+        if recovery_policy.lower() in {"", "off", "none"}:
+            recovery_policy = ""
+        elif recovery_policy.upper() not in {"P1", "P2", "P3", "P4", "P5"}:
+            raise ValueError("MAESTRO_RECOVERY_POLICY must be off or one of P1..P5")
+        recovery_review = float(os.getenv("MAESTRO_RECOVERY_REVIEW_SEC", "2"))
+        recovery_timeout = float(os.getenv("MAESTRO_RECOVERY_FIXED_TIMEOUT_SEC", "60"))
+        if recovery_review <= 0 or recovery_timeout <= 0:
+            raise ValueError("MAESTRO_RECOVERY_REVIEW_SEC and _FIXED_TIMEOUT_SEC must be positive")
+        recovery_attempts = int(os.getenv("MAESTRO_RECOVERY_MAX_NEW_ATTEMPTS", "2"))
+        if recovery_attempts < 0:
+            raise ValueError("MAESTRO_RECOVERY_MAX_NEW_ATTEMPTS must not be negative")
+        recovery_costs_json = os.getenv("MAESTRO_RECOVERY_COSTS_JSON", "").strip()
+        if recovery_costs_json:
+            try:
+                parsed_costs = json.loads(recovery_costs_json)
+            except json.JSONDecodeError as exc:
+                raise ValueError("MAESTRO_RECOVERY_COSTS_JSON must be valid JSON") from exc
+            if not isinstance(parsed_costs, dict):
+                raise ValueError("MAESTRO_RECOVERY_COSTS_JSON must be a JSON object")
         return cls(
+            recovery_policy=recovery_policy.upper(),
+            recovery_review_sec=recovery_review,
+            recovery_fixed_timeout_sec=recovery_timeout,
+            recovery_max_new_attempts=recovery_attempts,
+            recovery_costs_json=recovery_costs_json,
             **deadline_values,
             skill_durations_json=skill_durations_json,
             outcome_model_path=os.getenv("MAESTRO_OUTCOME_MODEL_PATH", "").strip(),

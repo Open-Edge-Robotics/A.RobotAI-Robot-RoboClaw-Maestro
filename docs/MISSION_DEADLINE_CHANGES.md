@@ -2,7 +2,7 @@
 
 미션에 마감 시각(mission deadline)을 둘 수 있게 했습니다. 마감이 있는 미션은 BT runner가 tick마다 **확인(check)과 backup 투입 결정을 언제까지 해야 하는지** 계산하고 이벤트로 알립니다.
 
-**이 변경은 실행 흐름을 바꾸지 않습니다.** 명령 전송, 취소, task 상태 변경, backup 자동 투입은 하지 않습니다. deadline이 없는 미션은 이전과 완전히 같게 동작합니다. 실제 결정(wait / check / backup / escalate)은 운영자나 이후의 recovery policy가 맡습니다.
+**이 변경은 실행 흐름을 바꾸지 않습니다.** 명령 전송, 취소, task 상태 변경, backup 자동 투입은 하지 않습니다. deadline이 없는 미션은 이전과 완전히 같게 동작합니다. 실제 결정(wait / check / backup / escalate)은 운영자나 recovery policy([PHASE_C.md](PHASE_C.md), `MAESTRO_RECOVERY_POLICY`)가 맡습니다.
 
 ## 용어 규칙
 

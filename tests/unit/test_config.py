@@ -93,3 +93,29 @@ def test_deadline_settings_from_env(monkeypatch):
     monkeypatch.setenv("MAESTRO_SKILL_DURATIONS_JSON", "[1]")
     with pytest.raises(ValueError):
         Settings.from_env()
+
+
+def test_settings_parse_recovery_policy(monkeypatch):
+    monkeypatch.setenv("MAESTRO_RECOVERY_POLICY", "p5")
+    monkeypatch.setenv("MAESTRO_RECOVERY_REVIEW_SEC", "3")
+    monkeypatch.setenv("MAESTRO_RECOVERY_COSTS_JSON", '{"human": 200}')
+
+    settings = Settings.from_env()
+
+    assert settings.recovery_policy == "P5"
+    assert settings.recovery_review_sec == 3.0
+    assert settings.recovery_costs_json == '{"human": 200}'
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("MAESTRO_RECOVERY_POLICY", "P9"),
+        ("MAESTRO_RECOVERY_REVIEW_SEC", "0"),
+        ("MAESTRO_RECOVERY_COSTS_JSON", "[1]"),
+    ],
+)
+def test_settings_reject_bad_recovery_values(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError):
+        Settings.from_env()

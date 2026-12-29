@@ -157,3 +157,7 @@ python scripts/experiment.py evaluate --model experiments/outcome_model.json \
 | LLM 입력을 원시 기록과 evidence 요약 중에서 선택 | LLM 복구 비교 |
 
 이 항목들은 BT 실행 의미를 바꾸므로 별도 커밋과 리뷰로 진행합니다.
+
+## Phase C
+
+정책 비교(P1–P5), 민감도 분석, LLM 입력 비교는 [PHASE_C.md](PHASE_C.md)를 보세요 (`scripts/experiment.py phase-c | sensitivity | llm-compare`).
