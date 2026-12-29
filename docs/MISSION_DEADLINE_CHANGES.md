@@ -98,7 +98,23 @@
 - **check 실행기**: τ_chk는 결정 시각 계산에만 쓰입니다. 실행 기록 조회 RPC는 RoboClaw에 아직 없습니다(아래 참고).
 - **여러 task의 backup 로봇 경쟁**: 각 task를 독립적으로 계산하므로, 같은 backup 로봇을 두 task가 동시에 쓰려는 경우는 고려하지 않습니다.
 
-## RoboClaw 쪽 검토 결과
+## RoboClaw 연동 (protocol 확장)
+
+RoboClaw 검토에서 "필요"로 분류한 7개 항목을 두 저장소에 반영했습니다. protocol은 필드 추가만 했으므로 구버전 robot이나 Maestro와도 동작합니다. 자세한 내용은 `docs/PROTOCOL.md`의 "진행 보고, 실행 기록 조회, 시계" 절에 있습니다.
+
+| # | 필요 항목 | RoboClaw | Maestro |
+|---|---|---|---|
+| 1 | 진행 보고와 시각 | `ACCEPTED`·`RUNNING` TaskUpdate, accepted/started/finished_at_ms (journal 컬럼 추가) | `command_progress()`에 기록 |
+| 2 | 실행 기록 조회 | `QueryCommand` 응답, 실행 중인 명령을 다시 보내면 `RUNNING`으로 답함 | `query_command()` (τ_chk timeout) |
+| 3 | 식별자 | TaskUpdate에 idempotency_key, attempt_id, mission_id | 늦게 온 결과를 `late_results()`에 보관 |
+| 4 | timeout 구분 | `SKILL_TIMEOUT`, `DEADLINE_EXPIRED`, `DEADLINE_EXCEEDED` | 기존 경로로 `result["error_code"]`에 전달 |
+| 5 | 큐 대기 시간 | agent 큐 대기 시간을 skill timeout에서 뺌. 1초 미만은 `DEADLINE_TOO_SHORT`로 거부 | — |
+| 6 | 텔레메트리 | current_task_id, current_skill, queue_depth, operational_state, pose 측정 시각 | 기존 필드 그대로 사용 |
+| 7 | 시계 동기화 | server_time_ms로 offset을 보정하고, 2초를 넘으면 경고 | `server_time_ms`, `timeout_ms` 전송 |
+
+**아직 연결하지 않은 것:** `query_command()`와 `late_results()`는 API만 있습니다. BT runner와 reconciliation이 이를 써서 UNKNOWN을 해소하는 것은 Phase C에서 합니다.
+
+## RoboClaw 검토 결과 (원문, 위 표로 반영됨)
 
 RoboClaw를 수정하지 않아도 이 변경은 그대로 동작합니다. 다만 결정 시각과 check의 정확도는 다음 항목에 달려 있습니다.
 

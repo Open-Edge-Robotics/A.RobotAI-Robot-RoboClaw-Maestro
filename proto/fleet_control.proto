@@ -47,6 +47,8 @@ message Telemetry {
   string current_skill = 10;
   uint32 queue_depth = 11;
   repeated string health_issues = 12;
+  // When the pose was measured (Maestro clock when the robot knows the offset), not
+  // when the message was sent. Falls back to the send time when the pose has no stamp.
   int64 observed_at_ms = 13;
 }
 
@@ -55,8 +57,14 @@ message CommandAck {
   bool accepted = 2;
   string error_code = 3;
   string message = 4;
+  // Time the robot received the command (Maestro clock when the offset is known).
+  int64 received_at_ms = 5;
 }
 
+// status: ACCEPTED and RUNNING are progress reports (non-terminal); SUCCEEDED and FAILED
+// are final results; NOT_FOUND answers a query for a command the robot does not know.
+// Timestamps are milliseconds on the Maestro clock when the robot knows the offset
+// (RegistrationResult.server_time_ms), otherwise on the robot clock; 0 means unknown.
 message TaskUpdate {
   string command_id = 1;
   string task_id = 2;
@@ -65,6 +73,15 @@ message TaskUpdate {
   string message = 5;
   string result_json = 6;
   string error_code = 7;
+  string idempotency_key = 8;
+  string attempt_id = 9;
+  string mission_id = 10;
+  int64 accepted_at_ms = 11;
+  int64 started_at_ms = 12;
+  int64 finished_at_ms = 13;
+  int64 sent_at_ms = 14;
+  // command_id of the QueryCommand this update answers; empty for ordinary updates.
+  string in_reply_to = 15;
 }
 
 message RobotToMaestro {
@@ -83,6 +100,8 @@ message RobotToMaestro {
 message RegistrationResult {
   bool accepted = 1;
   string message = 2;
+  // Maestro wall clock when the result was sent; the robot estimates its clock offset.
+  int64 server_time_ms = 3;
 }
 
 message ExecuteTaskCommand {
@@ -93,6 +112,8 @@ message ExecuteTaskCommand {
   string idempotency_key = 5;
   string instruction = 6;
   int64 deadline_ms = 7;
+  // Relative budget measured when Maestro sent the command; bounds the clock-skew error.
+  int64 timeout_ms = 8;
 }
 
 message ExecuteSkillCommand {
@@ -104,11 +125,18 @@ message ExecuteSkillCommand {
   string skill_name = 6;
   string params_json = 7;
   int64 deadline_ms = 8;
+  int64 timeout_ms = 9;
 }
 
 message CancelTaskCommand { string task_id = 1; }
 message EmergencyStopCommand { string reason = 1; }
 message RequestSnapshotCommand { string image_type = 1; }
+// Ask for the stored state of an earlier command (execution record). The robot answers
+// with a TaskUpdate whose in_reply_to is this message's command_id.
+message QueryCommand {
+  string idempotency_key = 1;
+  string command_id = 2;
+}
 
 message MaestroToRobot {
   string protocol_version = 1;
@@ -120,5 +148,6 @@ message MaestroToRobot {
     CancelTaskCommand cancel_task = 13;
     EmergencyStopCommand emergency_stop = 14;
     RequestSnapshotCommand request_snapshot = 15;
+    QueryCommand query_command = 16;
   }
 }

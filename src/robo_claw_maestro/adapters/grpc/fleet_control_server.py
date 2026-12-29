@@ -35,6 +35,60 @@ from .generated import fleet_control_pb2_grpc as pb2_grpc
 
 PROTOCOL_VERSION = "1"
 _TERMINAL_UPDATES = {"SUCCEEDED", "FAILED", "CANCELLED", "TIMED_OUT"}
+# Final results that arrived with no waiting request (after a transport error), kept by
+# idempotency key so a later recovery step can record them; bounded per session.
+_LATE_RESULT_LIMIT = 256
+
+
+def _now_ms() -> int:
+    return int(datetime.now(UTC).timestamp() * 1000)
+
+
+@dataclass(frozen=True, slots=True)
+class CommandRecord:
+    """A robot's report on one command: progress, a final result, or a query answer.
+
+    Timestamps are milliseconds on the Maestro clock when the robot synchronized its
+    offset at registration (RegistrationResult.server_time_ms); 0 means not reported.
+    """
+
+    command_id: str
+    task_id: str
+    status: str  # ACCEPTED | RUNNING | SUCCEEDED | FAILED | NOT_FOUND
+    idempotency_key: str = ""
+    attempt_id: str = ""
+    mission_id: str = ""
+    message: str = ""
+    error_code: str = ""
+    result: dict[str, Any] = field(default_factory=dict)
+    accepted_at_ms: int = 0
+    started_at_ms: int = 0
+    finished_at_ms: int = 0
+    sent_at_ms: int = 0
+    received_at_ms: int = 0  # Maestro clock, when this report arrived
+
+    @property
+    def terminal(self) -> bool:
+        return self.status in _TERMINAL_UPDATES
+
+    @classmethod
+    def from_update(cls, update, result: dict[str, Any]) -> CommandRecord:
+        return cls(
+            command_id=update.command_id,
+            task_id=update.task_id,
+            status=update.status,
+            idempotency_key=update.idempotency_key,
+            attempt_id=update.attempt_id,
+            mission_id=update.mission_id,
+            message=update.message,
+            error_code=update.error_code,
+            result=result,
+            accepted_at_ms=update.accepted_at_ms,
+            started_at_ms=update.started_at_ms,
+            finished_at_ms=update.finished_at_ms,
+            sent_at_ms=update.sent_at_ms,
+            received_at_ms=_now_ms(),
+        )
 
 
 @dataclass(slots=True)
@@ -46,6 +100,10 @@ class FleetSession:
     latest_status: RobotStatusSnapshot
     pending: dict[str, asyncio.Future[RemoteTaskResult]] = field(default_factory=dict)
     subscribers: set[asyncio.Queue[RobotStatusSnapshot]] = field(default_factory=set)
+    queries: dict[str, asyncio.Future[CommandRecord]] = field(default_factory=dict)
+    # Latest report per command id, including ACCEPTED / RUNNING progress.
+    progress: dict[str, CommandRecord] = field(default_factory=dict)
+    late_results: dict[str, CommandRecord] = field(default_factory=dict)
 
 
 class FleetControlHub(pb2_grpc.FleetControlServicer):
@@ -123,7 +181,9 @@ class FleetControlHub(pb2_grpc.FleetControlServicer):
         self._register_robot(first, descriptor)
         yield pb2.MaestroToRobot(
             protocol_version=PROTOCOL_VERSION,
-            registration_result=pb2.RegistrationResult(accepted=True, message="registered"),
+            registration_result=pb2.RegistrationResult(
+                accepted=True, message="registered", server_time_ms=_now_ms()
+            ),
         )
         consumer = asyncio.create_task(self._consume(session, request_iterator))
         try:
@@ -177,13 +237,20 @@ class FleetControlHub(pb2_grpc.FleetControlServicer):
                     )
             elif message.HasField("task_update"):
                 update = message.task_update
+                try:
+                    result = json.loads(update.result_json) if update.result_json else {}
+                except json.JSONDecodeError:
+                    result = {"raw_result": update.result_json}
+                if update.error_code:
+                    result["error_code"] = update.error_code
+                record = CommandRecord.from_update(update, result)
+                if update.in_reply_to:
+                    query = session.queries.get(update.in_reply_to)
+                    if query is not None and not query.done():
+                        query.set_result(record)
+                if update.status != "NOT_FOUND":
+                    self._remember(session, record)
                 if update.status in _TERMINAL_UPDATES:
-                    try:
-                        result = json.loads(update.result_json) if update.result_json else {}
-                    except json.JSONDecodeError:
-                        result = {"raw_result": update.result_json}
-                    if update.error_code:
-                        result["error_code"] = update.error_code
                     self._resolve(
                         session,
                         update.command_id,
@@ -288,6 +355,67 @@ class FleetControlHub(pb2_grpc.FleetControlServicer):
             session.pending.pop(command_id, None)
 
     @staticmethod
+    def _remember(session: FleetSession, record: CommandRecord) -> None:
+        session.progress[record.command_id] = record
+        while len(session.progress) > _LATE_RESULT_LIMIT:
+            session.progress.pop(next(iter(session.progress)))
+        waiting = session.pending.get(record.command_id)
+        if record.terminal and (waiting is None or waiting.done()):
+            session.late_results[record.idempotency_key or record.command_id] = record
+            while len(session.late_results) > _LATE_RESULT_LIMIT:
+                session.late_results.pop(next(iter(session.late_results)))
+
+    def command_progress(self, robot_id: str, command_id: str) -> CommandRecord | None:
+        """Latest report (ACCEPTED / RUNNING / final) the robot sent for ``command_id``."""
+        session = self._sessions.get(robot_id)
+        return session.progress.get(command_id) if session is not None else None
+
+    def late_results(self, robot_id: str) -> list[CommandRecord]:
+        """Final results that arrived with no waiting request, oldest first."""
+        session = self._sessions.get(robot_id)
+        return list(session.late_results.values()) if session is not None else []
+
+    async def query_command(
+        self,
+        robot_id: str,
+        *,
+        idempotency_key: str = "",
+        command_id: str = "",
+        timeout_sec: float = 4.0,
+    ) -> CommandRecord:
+        """Ask the robot for its record of an earlier command (a check by execution record).
+
+        Returns a NOT_FOUND record when the robot does not know the command. Raises
+        ``RobotGatewayError`` when no answer arrives within ``timeout_sec`` (the check
+        timeout), which means the check gave no information.
+        """
+        if not idempotency_key and not command_id:
+            raise ValueError("idempotency_key or command_id is required")
+        session = self._session(robot_id)
+        query_id = uuid4().hex
+        future: asyncio.Future[CommandRecord] = asyncio.get_running_loop().create_future()
+        session.queries[query_id] = future
+        try:
+            session.outbound.put_nowait(
+                pb2.MaestroToRobot(
+                    protocol_version=PROTOCOL_VERSION,
+                    command_id=query_id,
+                    query_command=pb2.QueryCommand(
+                        idempotency_key=idempotency_key, command_id=command_id
+                    ),
+                )
+            )
+        except asyncio.QueueFull as exc:
+            session.queries.pop(query_id, None)
+            raise RobotUnavailable(f"command queue full for robot {robot_id}") from exc
+        try:
+            return await asyncio.wait_for(future, timeout=timeout_sec)
+        except TimeoutError as exc:
+            raise RobotGatewayError(f"FleetControl query timeout: {query_id}") from exc
+        finally:
+            session.queries.pop(query_id, None)
+
+    @staticmethod
     def _resolve(session: FleetSession, command_id: str, result: RemoteTaskResult) -> None:
         future = session.pending.get(command_id)
         if future is not None and not future.done():
@@ -298,6 +426,9 @@ class FleetControlHub(pb2_grpc.FleetControlServicer):
         for future in session.pending.values():
             if not future.done():
                 future.set_exception(RobotUnavailable(message))
+        for query in session.queries.values():
+            if not query.done():
+                query.set_exception(RobotUnavailable(message))
 
     async def ping(self, robot_id: str) -> bool:
         return robot_id in self._sessions
@@ -352,6 +483,7 @@ class FleetControlHub(pb2_grpc.FleetControlServicer):
                     idempotency_key=idempotency_key or task_id,
                     instruction=instruction,
                     deadline_ms=int((datetime.now(UTC).timestamp() + timeout_sec) * 1000),
+                    timeout_ms=int(timeout_sec * 1000),
                 ),
             ),
             timeout_sec,
@@ -392,6 +524,7 @@ class FleetControlHub(pb2_grpc.FleetControlServicer):
                     skill_name=skill_name,
                     params_json=json.dumps(params),
                     deadline_ms=int((datetime.now(UTC).timestamp() + timeout_sec) * 1000),
+                    timeout_ms=int(timeout_sec * 1000),
                 ),
             ),
             timeout_sec,
